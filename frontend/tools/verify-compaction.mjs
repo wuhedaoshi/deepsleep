@@ -472,3 +472,33 @@ assert.equal(useChatStore.getState().sessionCache['auto-on'].compaction?.lastRou
 console.log(
   'PASS auto compaction switch: off skips threshold/overflow auto summaries, manual still works, on restores behavior'
 )
+
+// —— 已加载且没有待保存修改的会话置顶：只更新 pinned 与摘要，不重写消息 ——
+const nativeTransaction = IDBDatabase.prototype.transaction
+let pinTransactions = []
+IDBDatabase.prototype.transaction = function (stores, mode, options) {
+  const names = Array.isArray(stores) ? stores : [stores]
+  if (names.includes('sessions') || names.includes('messages')) {
+    pinTransactions.push(names)
+  }
+  return nativeTransaction.call(this, stores, mode, options)
+}
+try {
+  await seed('pin-clean', long)
+  db.releaseMessageCache('pin-clean')
+  pinTransactions = []
+  storeApi.pinSessions(['pin-clean'], true)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  const observed = pinTransactions.slice()
+  assert.equal(observed.some((names) => names.includes('messages')), false)
+  assert.equal(observed.some((names) => names.includes('sessions')), true)
+} finally {
+  IDBDatabase.prototype.transaction = nativeTransaction
+}
+assert.equal((await db.loadSession('pin-clean'))?.pinned, true)
+assert.equal(
+  (await db.loadSessionSummaries()).find((item) => item.id === 'pin-clean')?.pinned,
+  true
+)
+assert.equal(useChatStore.getState().sessionCache['pin-clean']?.pinned, true)
+console.log('PASS cached-session pin updates only pinned/summary metadata (no message rewrite)')

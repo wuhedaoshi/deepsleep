@@ -1158,6 +1158,15 @@ export const pinSessions = (ids: string[], pinned = true) => {
     return
   }
   const targets = new Set(ids)
+  const before = get()
+  const previous = new Map<string, { summary?: boolean; cached?: boolean }>()
+  for (const id of targets) {
+    const cached = Object.hasOwn(before.sessionCache, id) ? before.sessionCache[id] : undefined
+    previous.set(id, {
+      summary: before.sessions.find((session) => session.id === id)?.pinned,
+      cached: cached?.pinned,
+    })
+  }
   set((state) => {
     const sessionCache = { ...state.sessionCache }
     for (const id of targets) {
@@ -1175,31 +1184,64 @@ export const pinSessions = (ids: string[], pinned = true) => {
       sessionCache,
     }
   })
-  for (const id of targets) {
-    const session = getSession(id)
-    if (session) {
-      persist(id)
-    } else {
-      void db.setSessionPinned(id, pinned).then(
-        (updated) => {
-          if (!updated) {
-            // 会话已不存在（例如刚被删除）：移除过时的列表项，别把旧快照写回去。
-            set((state) => ({
-              sessions: state.sessions.filter((summary) => summary.id !== id),
-            }))
-          }
-        },
-        (error: unknown) => {
-          db.reportStorageError('pin session')(error)
+  const revert = (id: string) => {
+    const original = previous.get(id)
+    if (original === undefined) {
+      return
+    }
+    set((state) => {
+      const cached = state.sessionCache[id]
+      const summary = state.sessions.find((session) => session.id === id)
+      // 只撤销仍是本次写入的值；期间用户又改过就不覆盖新状态。
+      const revertCache = cached !== undefined && cached.pinned === pinned
+      const revertSummary = summary !== undefined && summary.pinned === pinned
+      if (!revertCache && !revertSummary) {
+        return state
+      }
+      return {
+        sessions: sortSessions(
+          state.sessions.map((item) =>
+            item.id === id && item.pinned === pinned
+              ? { ...item, pinned: original.summary }
+              : item
+          )
+        ),
+        sessionCache:
+          cached !== undefined && cached.pinned === pinned
+            ? { ...state.sessionCache, [id]: { ...cached, pinned: original.cached } }
+            : state.sessionCache,
+      }
+    })
+  }
+  const pinInStore = (id: string) => {
+    void db.setSessionPinned(id, pinned).then(
+      (updated) => {
+        if (updated) {
+          return
+        }
+        if (getSession(id)) {
+          // 内存里的新会话还没落库：交给正常保存队列，别把列表项删掉。
+          persist(id)
+        } else {
+          // 会话已不存在（例如刚被删除）：移除过时的列表项，别把旧快照写回去。
           set((state) => ({
-            sessions: sortSessions(
-              state.sessions.map((summary) =>
-                summary.id === id ? { ...summary, pinned: !pinned } : summary
-              )
-            ),
+            sessions: state.sessions.filter((summary) => summary.id !== id),
           }))
         }
-      )
+      },
+      (error: unknown) => {
+        db.reportStorageError('pin session')(error)
+        revert(id)
+      }
+    )
+  }
+  for (const id of targets) {
+    // 有未保存修改的会话沿用保存队列，让置顶和其它修改一起落盘；
+    // 其余（包括已打开但干净的会话）只改 sessions/sessionSummaries 的 pinned，不重写消息。
+    if (getSession(id) && unsavedSessions.has(id)) {
+      persist(id)
+    } else {
+      pinInStore(id)
     }
   }
 }
