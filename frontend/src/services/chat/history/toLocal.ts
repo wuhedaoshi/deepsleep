@@ -470,13 +470,11 @@ const buildTree = (
     (best, message) => (compareIds(message.id, best) > 0 ? message.id : best),
     messages[0].id
   )
-  const startId =
-    typeof currentId === 'number' || typeof currentId === 'string'
-      ? String(currentId)
-      : converted.has(fallbackId)
-        ? fallbackId
-        : (roots[0]?.id ?? '')
-  let cursor: Message = converted.get(startId) ?? fail()
+  const selected = typeof currentId === 'number' || typeof currentId === 'string'
+    ? converted.get(String(currentId))
+    : undefined
+  // Some exports retain a current pointer after its branch has been removed.
+  let cursor: Message = selected ?? converted.get(fallbackId) ?? fail()
   cursor.selectedChildId = undefined
   const pathSeen = new Set<string>()
   for (;;) {

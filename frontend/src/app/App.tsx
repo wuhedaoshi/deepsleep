@@ -1,3 +1,4 @@
+import { openSettings } from '../components/settings/settingsDialogState.js'
 import clsx from 'clsx'
 import { useEffect } from 'react'
 import { useTranslate } from '../i18n/index.js'
@@ -28,6 +29,7 @@ import { useEdgeSwipe } from '../components/sider/useEdgeSwipe.js'
 import { logGrid, logLayout, logWarn, markBootReady, previousBootCrashed } from '../services/log.js'
 import { MediaViewer } from '../components/media/MediaViewer.js'
 import { MobileSider, Sider } from '../components/sider/Sider.js'
+import { CompactionConfirm } from '../components/chatInput/CompactionConfirm.js'
 import styles from './App.module.css'
 
 export const App = () => {
@@ -39,6 +41,7 @@ export const App = () => {
   const siderOpen = useMobileSider((state) => state.open)
   const ready = useChatStore((state) => state.ready)
   const initError = useChatStore((state) => state.initError)
+  const storageWarning = useChatStore((state) => state.storageWarning)
   const saveError = useChatStore((state) => Object.values(state.sessionSaveErrors).some(Boolean))
   const importingHistory = useChatStore((state) => state.importingHistory)
   const session = useChatStore((state) =>
@@ -80,15 +83,16 @@ export const App = () => {
     if (crashedAt !== null) {
       logWarn('boot', `上次启动异常中断：${new Date(crashedAt).toISOString()}`)
     }
+    // The shell has mounted and can show storage loading or retry controls.
+    markBootReady()
     void initChat()
     // 首次打开先在设置里输入 API Key
     ensureApiKey()
   }, [])
 
-  // 首帧就绪即打点：之后若再崩溃，下次就知道「上次没走完」
+  // 会话索引就绪后单独记录首帧布局。
   useEffect(() => {
     if (ready) {
-      markBootReady()
       // 量一次几何 + 九宫格命中：白屏时用来回答「屏幕上是我们的界面还是空的」
       requestAnimationFrame(() => {
         logLayout('ready')
@@ -121,6 +125,15 @@ export const App = () => {
       <div ref={frameRef} className={styles.frame}>
         {isMobile ? <MobileSider /> : siderCollapsed ? null : <Sider />}
         <main className={clsx(styles.main, isMobile && siderOpen && styles.mainPushed)} data-ds-main>
+          {storageWarning && (
+            <aside className={styles.storageWarning} role="status">
+              <span>{t('storageWarning')}</span>
+              <Button variant="outlined" size="s" onClick={() => openSettings('data')}>
+                {t('storageRecoveryAction')}
+              </Button>
+            </aside>
+          )}
+
           {saveError ? (
             <div className={styles.saveError} role="alert">
               <span>{t('sessionSaveFailed')}</span>
@@ -130,7 +143,7 @@ export const App = () => {
                 disabled={importingHistory}
                 onClick={retrySaveSessions}
               >
-                {t('retry')}
+                {t('storageRetrySave')}
               </Button>
             </div>
           ) : null}
@@ -157,7 +170,7 @@ export const App = () => {
                         }
                       }}
                     >
-                      {t('retry')}
+                      {t('storageRetryRead')}
                     </Button>
                   ) : null}
                 </div>
@@ -176,6 +189,7 @@ export const App = () => {
         <SearchPanel />
       </div>
       <SettingsDialog />
+      <CompactionConfirm />
       <MediaViewer />
       <Toast />
     </>

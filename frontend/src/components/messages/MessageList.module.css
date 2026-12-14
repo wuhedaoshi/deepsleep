@@ -35,3 +35,11 @@
   margin: 0 auto;
   padding-bottom: 24px;
 }
+
+.pageControl {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-block: 16px;
+}

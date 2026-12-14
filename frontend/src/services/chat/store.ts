@@ -1,6 +1,9 @@
+import { hasNativeWatermark, inspectStorage, writeStorageWatermark } from './storageWatermark.js'
 import { create } from 'zustand'
 import { createId } from '../../utils/id.js'
 import { ApiError, streamMessage } from '../api/client.js'
+import { connectionFor, openCodeProtocol } from '../api/connections.js'
+import { streamCompatibleChat } from '../api/compatibleChat.js'
 import { appendWebContext, retrieveWeb } from '../api/clientWeb.js'
 import { DEFAULT_SYSTEM_PROMPT, type ApiMode } from '../api/types.js'
 import { extractFileIds, getFileErrorCode, getSingleMessageLimit, isRetryableApiError } from '../api/errors.js'
@@ -27,14 +30,25 @@ import {
   compactSession,
   CompactionError,
   DEFAULT_MODEL,
-  evaluateCompaction,
+  evaluateRequestContext,
+  getCompactionContext,
   isContextOverflowError,
+  outputCapFor,
+  policyFor,
+  previewManualCompaction,
+  readContextOverflow,
   resolveWindow,
   serverTools,
+  type CompactionPreview,
 } from './compaction.js'
+import {
+  invalidateSearchIndex,
+  noteSearchSessionChanged,
+  noteSearchSessionRemoved,
+} from './search.js'
 import { isRiskyImageType } from '../images.js'
 import { errorSummary, logError, logInfo } from '../log.js'
-import type { TranslationMessage } from '../../i18n/index.js'
+import type { TranslationKey, TranslationMessage } from '../../i18n/index.js'
 import { createLatestReminder } from './latestReminder.js'
 import {
   applyEvent,
@@ -49,6 +63,7 @@ import {
   type FileAttachment,
   type Message,
   type Session,
+  type SessionCompaction,
   type SessionSummary,
   type UserMessage,
 } from './types.js'
@@ -92,6 +107,7 @@ type ChatState = {
   sessions: SessionSummary[]
   sessionCache: Record<string, Session>
   sessionLoadErrors: Record<string, boolean>
+  storageWarning: boolean
   sessionSaveErrors: Record<string, boolean>
   /** null 表示新对话（欢迎页） */
   activeId: string | null
@@ -100,6 +116,8 @@ type ChatState = {
   streaming: Record<string, AbortController>
   /** 正在做上下文压缩的会话（自动触发与手动 /compact 都登记在这里） */
   compacting: Record<string, boolean>
+  /** 手动压缩待确认的预览；确认前不会发摘要请求 */
+  compactionPrompt: { sessionId: string; preview: CompactionPreview | null } | null
 }
 
 export const useChatStore = create<ChatState>(() => ({
@@ -109,11 +127,13 @@ export const useChatStore = create<ChatState>(() => ({
   sessions: [],
   sessionCache: {},
   sessionLoadErrors: {},
+  storageWarning: false,
   sessionSaveErrors: {},
   activeId: null,
   messageJump: null,
   streaming: {},
   compacting: {},
+  compactionPrompt: null,
 }))
 
 const { getState: get, setState: set } = useChatStore
@@ -150,6 +170,19 @@ let accessSequence = 0
 let historyEpoch = 0
 let initTask: Promise<void> | undefined
 const sessionLoads = new Map<string, { promise: Promise<void> }>()
+/** 手动压缩的结果：正常压完 / 没有可压区间 / 失败 / 被取消。 */
+export type ManualCompactionOutcome = 'done' | 'nothing' | 'failed' | 'cancelled'
+type CompactionTask = {
+  controller: AbortController
+  promise: Promise<ManualCompactionOutcome>
+  epoch: number
+}
+/** 进行中的手动压缩任务：缓存淘汰与历史替换都要避开它们。 */
+const compactionTasks = new Map<string, CompactionTask>()
+const lastCompactionFailure = new Map<string, TranslationKey>()
+/** 正在压缩的会话：手动任务登记在 map 里，自动压缩登记在 state.compacting。 */
+const sessionCompacting = (sessionId: string) =>
+  get().compacting[sessionId] === true || compactionTasks.has(sessionId)
 
 const touchSession = (id: string) => sessionAccess.set(id, ++accessSequence)
 
@@ -164,6 +197,7 @@ const trimSessionCache = () => {
       (id) =>
         id !== state.activeId &&
         !Object.hasOwn(state.streaming, id) &&
+        !compactionTasks.has(id) &&
         !unsavedSessions.has(id) &&
         !deletingSessions.has(id)
     )
@@ -171,6 +205,7 @@ const trimSessionCache = () => {
   const evicted = new Set(removable.slice(0, ids.length - SESSION_CACHE_LIMIT))
   for (const id of evicted) {
     sessionAccess.delete(id)
+    db.releaseMessageCache(id)
   }
   if (evicted.size > 0) {
     set({
@@ -213,21 +248,71 @@ const updateReply = (sessionId: string, reply: AssistantMessage) =>
     ),
   }))
 
-const persist = (sessionId: string) => {
-  const session = getSession(sessionId)
-  if (session) {
-    unsavedSessions.add(sessionId)
-    if (deletingSessions.has(sessionId)) {
-      return
+let watermarkRevision = 0
+const refreshWatermark = (action: 'save' | 'delete') => {
+  if (!hasNativeWatermark() || get().storageWarning) {
+    return
+  }
+  const epoch = historyEpoch
+  const revision = ++watermarkRevision
+  void db.countSavedSessions().then((count) => {
+    if (epoch === historyEpoch && revision === watermarkRevision && !get().storageWarning) {
+      writeStorageWatermark(count, db.DB_VERSION, action)
     }
-    const epoch = historyEpoch
-    const files = pendingFiles.get(sessionId)
-    void db
-      .saveSession(session, files)
-      .then(() => {
-        if (epoch !== historyEpoch || !getSession(sessionId)) {
-          return
+  }).catch(db.reportStorageError('count saved sessions'))
+}
+
+const saveJobs = new Map<string, symbol>()
+const saveRetryDelays = [200, 600, 1500]
+
+/** 保存会话；返回最近一次任务是否成功落盘（被更新任务替换或被删除时返回 false）。 */
+const persist = (sessionId: string): Promise<boolean> => {
+  if (!getSession(sessionId) || deletingSessions.has(sessionId)) {
+    return Promise.resolve(false)
+  }
+  unsavedSessions.add(sessionId)
+  const epoch = historyEpoch
+  const job = Symbol()
+  saveJobs.set(sessionId, job)
+  const isCurrent = () => epoch === historyEpoch && saveJobs.get(sessionId) === job &&
+    !deletingSessions.has(sessionId)
+  return (async () => {
+    try {
+      for (let attempt = 0; isCurrent(); attempt += 1) {
+        const session = getSession(sessionId)
+        if (!session) {
+          return false
         }
+        const files = pendingFiles.get(sessionId)
+        try {
+          await db.saveSession(session, files)
+        } catch (error) {
+          if (!isCurrent()) {
+            return false
+          }
+          const reason = errorSummary(error)
+          const retry = /^(AbortError|QuotaExceededError|UnknownError|InvalidStateError)(:|$)/.test(reason)
+          const delay = retry ? saveRetryDelays[attempt] : undefined
+          logError('storage', delay === undefined ? '会话保存失败' : '会话保存将重试', {
+            action: 'save session', sessionId, attempt: attempt + 1, reason,
+            messageCount: session.messages.length, fileCount: files?.length ?? 0,
+          })
+          if (delay !== undefined) {
+            await new Promise((resolve) => setTimeout(resolve, delay))
+            continue
+          }
+          set((state) => ({
+            sessionSaveErrors: { ...state.sessionSaveErrors, [sessionId]: true },
+          }))
+          return false
+        }
+        if (!isCurrent()) {
+          return false
+        }
+        refreshWatermark('save')
+        noteSearchSessionChanged(sessionId)
+        void import('./backup.js').then(({ scheduleAutoBackup }) => scheduleAutoBackup())
+          .catch(db.reportStorageError('schedule automatic backup'))
         if (pendingFiles.get(sessionId) === files) {
           pendingFiles.delete(sessionId)
         }
@@ -240,16 +325,15 @@ const persist = (sessionId: string) => {
           }))
           trimSessionCache()
         }
-      })
-      .catch((error: unknown) => {
-        db.reportStorageError('save session')(error)
-        if (epoch === historyEpoch && getSession(sessionId)) {
-          set((state) => ({
-            sessionSaveErrors: { ...state.sessionSaveErrors, [sessionId]: true },
-          }))
-        }
-      })
-  }
+        return true
+      }
+      return false
+    } finally {
+      if (saveJobs.get(sessionId) === job) {
+        saveJobs.delete(sessionId)
+      }
+    }
+  })()
 }
 
 export const retrySaveSessions = () => {
@@ -294,6 +378,7 @@ const createReply = (modeOverride?: ApiMode): AssistantMessage & {
   const settings = useSettings.getState()
   const { model, thinking, search, thinkingEffort, safetyLevel, contextWindowOverride } = settings
   const apiMode = modeOverride ?? settings.apiMode
+  const connection = connectionFor(settings, 'chat')
   return {
     id: createId(),
     role: 'assistant',
@@ -302,10 +387,11 @@ const createReply = (modeOverride?: ApiMode): AssistantMessage & {
     thinking,
     requestPreferences: {
       apiMode,
-      system: selectedSystemPrompt(settings),
+      ...(connection ? { externalModel: connection.model, externalProvider: connection.profileId ?? connection.provider } : {}),
+      system: connection && !settings.activePromptId ? 'You are a helpful assistant.' : selectedSystemPrompt(settings),
       effort: thinkingEffort,
       safetyLevel,
-      window: resolveWindow(model, contextWindowOverride),
+      window: resolveWindow(model, contextWindowOverride, connection),
     },
     search,
     prefix: true,
@@ -349,8 +435,24 @@ export const initChat = (): Promise<void> => {
       const summaries = await db.loadSessionSummaries()
       logInfo('boot', `initChat: 读到 ${summaries.length} 条摘要`)
       if (epoch === historyEpoch) {
-        set({ ready: true, sessions: sortSessions(summaries) })
+        const storageWarning = inspectStorage(summaries.length)
+        set({ ready: true, storageWarning, sessions: sortSessions(summaries) })
+        if (!storageWarning && summaries.length > 0) {
+          writeStorageWatermark(summaries.length, db.DB_VERSION, 'save')
+          void import('./backup.js').then(({ scheduleAutoBackup }) => scheduleAutoBackup())
+        }
         logInfo('boot', 'initChat: 列表就绪')
+        void (async () => {
+          const storage = globalThis.navigator?.storage
+          const [persisted, estimate] = await Promise.all([
+            storage?.persist?.().catch(() => undefined),
+            storage?.estimate?.().catch(() => undefined),
+          ])
+          logInfo('storage', '启动存储诊断', {
+            persisted, usage: estimate?.usage, quota: estimate?.quota,
+            dbVersion: db.DB_VERSION, sessionCount: summaries.length,
+          })
+        })().catch(db.reportStorageError('storage diagnostics'))
       }
     } catch (error) {
       if (epoch === historyEpoch) {
@@ -441,6 +543,7 @@ const applyReplacedHistory = (summaries: SessionSummary[]) => {
   unsavedSessions.clear()
   pendingFiles.clear()
   clearAllDrafts()
+  invalidateSearchIndex()
   set({
     ready: true,
     initError: false,
@@ -449,6 +552,8 @@ const applyReplacedHistory = (summaries: SessionSummary[]) => {
     sessionLoadErrors: {},
     sessionSaveErrors: {},
     activeId: null,
+    compacting: {},
+    compactionPrompt: null,
   })
 }
 
@@ -457,8 +562,6 @@ type HistoryReplacePlan<T> = {
   write: () => Promise<T>
   /** 写完后从库里读回列表（也可以直接返回写入时的结果） */
   commit: () => Promise<SessionSummary[]>
-  /** 失败时把列表刷新成库里的实际内容：渐进导入会留下已写入的会话，界面要说实话 */
-  resyncOnFailure?: boolean
 }
 
 /** 替换历史对话的公共流程：停生成、等落盘、锁交互，成功后重置内存状态。 */
@@ -468,11 +571,15 @@ const runHistoryReplacement = async <T>(
   if (get().importingHistory) {
     throw new Error('History replacement is already in progress')
   }
-  set({ importingHistory: true })
+  set({ importingHistory: true, compactionPrompt: null })
   try {
     for (const controller of Object.values(get().streaming)) {
       controller.abort()
     }
+    for (const task of compactionTasks.values()) {
+      task.controller.abort()
+    }
+    // 不等待在途摘要请求返回：随后递增 epoch 并清空缓存，迟到的任务会自行丢弃结果。
     // 已开始的单条删除先同步到内存，避免本次替换失败后列表残留已被删除的记录。
     await Promise.all(deletionTasks)
     historyEpoch += 1
@@ -487,17 +594,11 @@ const runHistoryReplacement = async <T>(
       summaries = await plan.commit()
     } catch (error) {
       await db.clearStaging().catch(db.reportStorageError('clear unfinished history replacement'))
-      if (plan.resyncOnFailure === true) {
-        const partial = await plan
-          .commit()
-          .catch(db.reportStorageError('reload partially imported history'))
-        if (partial !== null && partial !== undefined) {
-          applyReplacedHistory(partial)
-        }
-      }
       throw error
     }
     applyReplacedHistory(summaries)
+    set({ storageWarning: false })
+    writeStorageWatermark(summaries.length, db.DB_VERSION, summaries.length ? 'import' : 'clear')
     return { result, sessions: summaries }
   } finally {
     set({ importingHistory: false })
@@ -518,28 +619,15 @@ const runHistoryReplacement = async <T>(
  */
 export const replaceHistory = async (write: () => Promise<void>): Promise<number> => {
   const { sessions } = await runHistoryReplacement({
-    write: async () => {
-      await db.clearStaging()
-      await write()
-    },
+    write,
     commit: () => db.commitStaging(),
   })
   return sessions.length
 }
 
-/**
- * 渐进替换：先清空本地数据，再按会话写入（大归档导入走这条）。
- * 中断时已写入的会话保留，界面刷新成实际内容而不是继续显示旧列表。
- */
+/** 大归档边解析边暂存，提交前保留旧库。 */
 export const replaceHistoryProgressively = async <T>(write: () => Promise<T>): Promise<T> => {
-  const { result } = await runHistoryReplacement({
-    write: async () => {
-      await db.beginHistoryReplace()
-      return write()
-    },
-    commit: () => db.loadSessionSummaries(),
-    resyncOnFailure: true,
-  })
+  const { result } = await runHistoryReplacement({ write, commit: db.commitStaging })
   return result
 }
 
@@ -554,7 +642,11 @@ export const selectSession = (id: string, messageId?: string) => {
   if (!get().importingHistory && get().sessions.some((session) => session.id === id)) {
     touchSession(id)
     const jump = messageId ? { sessionId: id, messageId } : null
-    set({ activeId: id, messageJump: jump })
+    set((state) => ({
+      activeId: id,
+      messageJump: jump,
+      compactionPrompt: state.compactionPrompt?.sessionId === id ? state.compactionPrompt : null,
+    }))
     void ensureSessionLoaded(id).then(() => {
       if (!jump || get().messageJump !== jump || get().activeId !== id || getStreamController(id)) {
         return
@@ -590,7 +682,9 @@ export const renameSession = (id: string, title: string) => {
         session.id === id ? { ...session, title } : session
       ),
     }))
-    void db.renameSession(id, title).catch(db.reportStorageError('rename session'))
+    void db.renameSession(id, title)
+      .then(() => noteSearchSessionChanged(id))
+      .catch(db.reportStorageError('rename session'))
   }
 }
 
@@ -612,12 +706,17 @@ const removeSessionData = async (id: string): Promise<boolean> => {
   deletingSessions.add(id)
   try {
     getStreamController(id)?.abort()
+    const compaction = compactionTasks.get(id)
+    compaction?.controller.abort()
+    // 同替换流程：删除标记与缓存移除足以拒绝迟到结果，不为可能不响应 abort 的请求卡住删除。
     // 等本会话的流收尾，避免删除之后又被收尾保存写回来。
     await waitForIdle(id)
     if (epoch !== historyEpoch) {
       return false
     }
     await db.deleteSession(id)
+    noteSearchSessionRemoved(id)
+    refreshWatermark('delete')
     if (epoch !== historyEpoch) {
       return true
     }
@@ -638,6 +737,7 @@ const removeSessionData = async (id: string): Promise<boolean> => {
         Object.entries(state.sessionSaveErrors).filter(([key]) => key !== id)
       ),
       activeId: state.activeId === id ? null : state.activeId,
+      compactionPrompt: state.compactionPrompt?.sessionId === id ? null : state.compactionPrompt,
     }))
     return true
   } catch (error) {
@@ -658,15 +758,40 @@ const removeSessionData = async (id: string): Promise<boolean> => {
 
 export const stopReply = (sessionId: string) => getStreamController(sessionId)?.abort()
 
-/** 手动压缩的结果：正常压完 / 没有可压区间 / 失败（无 Key、正忙、被取消等）。 */
-export type ManualCompactionOutcome = 'done' | 'nothing' | 'failed'
-
 /** 手动压缩指令：整条草稿只有这一段时按命令处理，不进对话、也不发请求。 */
 const TEXT_COMPACT_COMMAND = /^\/compact$/i
 
+/** 压缩失败的内部原因 → 用户可读的提示键。 */
+const compactionFailureKey = (reason: CompactionError['reason'] | undefined): TranslationKey => {
+  switch (reason) {
+    case 'no-api-key':
+      return 'compactFailedNoKey'
+    case 'empty-summary':
+      return 'compactFailedEmptySummary'
+    case 'truncated':
+      return 'compactFailedTruncated'
+    case 'incomplete':
+      return 'compactFailedIncomplete'
+    case 'not-shrinking':
+      return 'compactFailedNotShrinking'
+    default:
+      return 'compactFailed'
+  }
+}
+
 /** 压缩不产生消息，只能靠提示条说明结果。 */
-const showCompactOutcome = (outcome: ManualCompactionOutcome) => {
-  showToast({ key: outcome === 'done' ? 'compactDone' : outcome === 'nothing' ? 'compactNothing' : 'compactFailed' })
+const showCompactOutcome = (sessionId: string, outcome: ManualCompactionOutcome) => {
+  if (outcome === 'cancelled') {
+    lastCompactionFailure.delete(sessionId)
+    return
+  }
+  if (outcome === 'done' || outcome === 'nothing') {
+    lastCompactionFailure.delete(sessionId)
+    showToast({ key: outcome === 'done' ? 'compactDone' : 'compactNothing' })
+    return
+  }
+  showToast({ key: lastCompactionFailure.get(sessionId) ?? 'compactFailed' })
+  lastCompactionFailure.delete(sessionId)
 }
 
 /**
@@ -677,72 +802,215 @@ const showCompactOutcome = (outcome: ManualCompactionOutcome) => {
  */
 export const compactWithFeedback = (sessionId: string): void => {
   // 压缩进行中重复触发（连点圆环 / 又发一次 /compact）：不启动第二次，也不弹「失败」提示
-  if (get().compacting[sessionId] === true) {
+  if (get().compacting[sessionId] === true || compactionTasks.has(sessionId)) {
     return
   }
   void compactNow(sessionId).then((outcome) => {
-    showCompactOutcome(outcome)
+    showCompactOutcome(sessionId, outcome)
   })
+}
+
+/**
+ * 手动压缩前的确认入口：先算出会压哪几轮、保留几轮以及当前压力。
+ * 没有可压区间时直接提示并返回；真正的压缩与预览共用同一窗口/策略来源。
+ */
+export const requestCompaction = (sessionId: string): boolean => {
+  if (get().importingHistory || deletingSessions.has(sessionId)) {
+    return false
+  }
+  if (get().compacting[sessionId] === true || compactionTasks.has(sessionId)) {
+    return false
+  }
+  if (getStreamController(sessionId) !== undefined) {
+    showToast({ key: 'compactBusy' })
+    return false
+  }
+  const session = getSession(sessionId)
+  if (!session) {
+    return false
+  }
+  const settings = useSettings.getState()
+  const connection = connectionFor(settings, 'chat')
+  const window = resolveWindow(settings.model, settings.contextWindowOverride, connection)
+  const preview = previewManualCompaction(session, {
+    window,
+    policy: policyFor(window, outputCapFor(window, connection)),
+  })
+  if (preview === null) {
+    // 已压缩但没有可再压的区间：仍然允许从同一个入口恢复未压缩上下文。
+    if (session.compaction === undefined) {
+      showToast({ key: 'compactNothing' })
+      return false
+    }
+    set({ compactionPrompt: { sessionId, preview: null } })
+    return true
+  }
+  set({ compactionPrompt: { sessionId, preview } })
+  return true
+}
+
+export const closeCompactionPrompt = () => {
+  if (get().compactionPrompt) {
+    set({ compactionPrompt: null })
+  }
+}
+
+/** 确认手动压缩：关闭确认框并真正开始。 */
+export const confirmCompaction = () => {
+  const prompt = get().compactionPrompt
+  if (!prompt?.preview) {
+    return
+  }
+  set({ compactionPrompt: null })
+  compactWithFeedback(prompt.sessionId)
+}
+
+/** 取消进行中的手动压缩；自动压缩随停止生成一起取消。 */
+export const stopCompaction = (sessionId: string) => {
+  compactionTasks.get(sessionId)?.controller.abort()
+}
+
+/** 清除检查点，让后续请求重新携带完整历史（原始消息从未被删除）。 */
+export const clearCompaction = async (sessionId: string): Promise<boolean> => {
+  if (
+    get().importingHistory ||
+    deletingSessions.has(sessionId) ||
+    get().compacting[sessionId] === true ||
+    compactionTasks.has(sessionId) ||
+    getStreamController(sessionId) !== undefined
+  ) {
+    return false
+  }
+  const session = getSession(sessionId)
+  if (!session?.compaction) {
+    return false
+  }
+  updateSession(sessionId, (current) => {
+    if (!current.compaction) {
+      return current
+    }
+    const next = { ...current }
+    delete next.compaction
+    return next
+  })
+  if (await persist(sessionId)) {
+    return true
+  }
+  // 保存任务被后续写入替换时不算失败；只有仍然挂着未保存状态或保存报错才提示失败。
+  return get().sessionSaveErrors[sessionId] !== true && !unsavedSessions.has(sessionId)
 }
 
 /**
  * 手动压缩（对应 DSH 的 `/compact`）：跳过阈值判断，只要存在可压区间就压一次。
  *
  * 与自动压缩共用 `compactSession`，差别只有两点：不做 token 压力判定、不重试。
- * 自动压缩要等「上一轮 usage 逼近窗口」，手动则允许在还没满的时候先整理一段历史——
- * 长会话里提前压缩，比等到 800k 再被动触发更从容。
+ * 手动任务登记在 compactionTasks 里：期间该会话禁止发送/编辑/切版本，缓存不淘汰，
+ * 删除或替换历史时取消；完成时再核对 epoch 与锚点，避免把旧摘要落到新历史上。
  */
 export const compactNow = async (sessionId: string): Promise<ManualCompactionOutcome> => {
-  if (get().importingHistory || getStreamController(sessionId) !== undefined) {
+  if (
+    get().importingHistory ||
+    deletingSessions.has(sessionId) ||
+    getStreamController(sessionId) !== undefined
+  ) {
     return 'failed'
   }
-  if (get().compacting[sessionId] === true) {
+  if (get().compacting[sessionId] === true || compactionTasks.has(sessionId)) {
     return 'failed'
   }
   const session = getSession(sessionId)
   if (session === undefined) {
     return 'failed'
   }
+  const epoch = historyEpoch
+  const controller = new AbortController()
   set((state) => ({ compacting: { ...state.compacting, [sessionId]: true } }))
-  try {
-    const settings = useSettings.getState()
-    const result = await compactSession(session, settings.apiKey ?? '', undefined, {
-      envelope: {
-        model: settings.model,
-        apiMode: settings.apiMode,
-        system: selectedSystemPrompt(settings),
-        thinking: settings.thinking,
-        search: settings.search,
-        effort: settings.thinkingEffort,
-        safetyLevel: settings.safetyLevel,
-        policy: { window: resolveWindow(settings.model, settings.contextWindowOverride) },
-      },
-    })
-    updateSession(sessionId, (current) => ({
-      ...current,
-      compaction: {
-        summary: result.summary,
-        upToMessageId: result.upToMessageId,
-        lastRoundId: result.lastRoundId,
-        createdAt: Date.now(),
-        savedTokens: result.savedTokens,
-      },
-    }))
-    persist(sessionId)
-    return 'done'
-  } catch (error) {
-    // 没有可压区间不是错误：历史本来就比保留预算短，说清楚即可。
-    logError('compaction', '手动压缩未完成', {
-      reason: error instanceof CompactionError ? error.reason : 'other',
-      summary: errorSummary(error),
-    })
-    if (error instanceof CompactionError && error.reason === 'empty-range') {
-      return 'nothing'
+  lastCompactionFailure.delete(sessionId)
+  const run = (async (): Promise<ManualCompactionOutcome> => {
+    try {
+      const settings = useSettings.getState()
+      const connection = connectionFor(settings, 'chat')
+      const window = resolveWindow(settings.model, settings.contextWindowOverride, connection)
+      const result = await compactSession(session, settings.apiKey ?? '', controller.signal, {
+        envelope: {
+          model: settings.model,
+          apiMode: settings.apiMode,
+          connection,
+          system: connection && !settings.activePromptId ? 'You are a helpful assistant.' : selectedSystemPrompt(settings),
+          thinking: settings.thinking,
+          search: settings.search,
+          effort: settings.thinkingEffort,
+          safetyLevel: settings.safetyLevel,
+          policy: policyFor(window, outputCapFor(window, connection)),
+        },
+      })
+      if (controller.signal.aborted || epoch !== historyEpoch || deletingSessions.has(sessionId)) {
+        return 'cancelled'
+      }
+      const current = getSession(sessionId)
+      if (!current) {
+        return 'cancelled'
+      }
+      // 期间换过分支或历史被替换：同一个 id 已不代表同一段内容，丢弃结果。
+      if (!getVisibleMessages(current).some((message) => message.id === result.upToMessageId)) {
+        return 'cancelled'
+      }
+      updateSession(sessionId, (latest) => ({
+        ...latest,
+        compaction: {
+          summary: result.summary,
+          upToMessageId: result.upToMessageId,
+          lastRoundId: result.lastRoundId,
+          createdAt: Date.now(),
+          savedTokens: result.savedTokens,
+        },
+      }))
+      const saved = await persist(sessionId)
+      if (controller.signal.aborted || epoch !== historyEpoch || deletingSessions.has(sessionId)) {
+        return 'cancelled'
+      }
+      if (!saved) {
+        if (get().sessionSaveErrors[sessionId] === true) {
+          return 'failed'
+        }
+        // 保存任务被后续写入替换时，只要内存里仍是这次检查点，就由新的保存任务继续落盘。
+        const latest = getSession(sessionId)?.compaction
+        if (
+          latest?.upToMessageId !== result.upToMessageId ||
+          latest?.lastRoundId !== result.lastRoundId
+        ) {
+          return 'cancelled'
+        }
+      }
+      return 'done'
+    } catch (error) {
+      if (controller.signal.aborted) {
+        return 'cancelled'
+      }
+      // 没有可压区间不是错误：历史本来就比保留预算短，说清楚即可。
+      logError('compaction', '手动压缩未完成', {
+        reason: error instanceof CompactionError ? error.reason : 'other',
+        summary: errorSummary(error),
+      })
+      if (error instanceof CompactionError && error.reason === 'empty-range') {
+        return 'nothing'
+      }
+      lastCompactionFailure.set(
+        sessionId,
+        compactionFailureKey(error instanceof CompactionError ? error.reason : undefined)
+      )
+      return 'failed'
+    } finally {
+      set((state) => ({ compacting: { ...state.compacting, [sessionId]: false } }))
     }
-    return 'failed'
-  } finally {
-    set((state) => ({ compacting: { ...state.compacting, [sessionId]: false } }))
-  }
+  })()
+  compactionTasks.set(sessionId, { controller, promise: run, epoch })
+  void run.finally(() => {
+    if (compactionTasks.get(sessionId)?.promise === run) {
+      compactionTasks.delete(sessionId)
+    }
+  })
+  return run
 }
 
 /**
@@ -750,7 +1018,7 @@ export const compactNow = async (sessionId: string): Promise<ManualCompactionOut
  * 同步接收成功才清空草稿，附件原件由会话接管；保存失败仍通过保存入口重试。
  */
 export const sendMessage = (targetSessionId: string | null) => {
-  if (get().importingHistory || !get().ready) {
+  if (get().importingHistory || !get().ready || get().compactionPrompt !== null) {
     return false
   }
   const prepared = prepareDraftMessage(getDraft(targetSessionId), useUploads.getState().tasks)
@@ -758,17 +1026,31 @@ export const sendMessage = (targetSessionId: string | null) => {
     return false
   }
   const { text, files } = prepared
+  if (files.length > 0 && connectionFor(useSettings.getState(), 'chat')) {return false}
   // `/compact`：本地指令，不进对话也不发请求。
-  if (TEXT_COMPACT_COMMAND.test(text) && targetSessionId !== null) {
+  if (TEXT_COMPACT_COMMAND.test(text) && files.length === 0) {
+    if (targetSessionId === null) {
+      showToast({ key: 'compactNeedsSession' })
+      return false
+    }
+    if (get().compacting[targetSessionId] === true || compactionTasks.has(targetSessionId)) {
+      return false
+    }
     clearSentDraft(targetSessionId)
-    compactWithFeedback(targetSessionId)
+    requestCompaction(targetSessionId)
     return true
   }
   const now = Date.now()
   let sessionId = targetSessionId
   if (
     sessionId !== null &&
-    (deletingSessions.has(sessionId) || getStreamController(sessionId) || !getSession(sessionId))
+    (
+      deletingSessions.has(sessionId) ||
+      getStreamController(sessionId) ||
+      get().compacting[sessionId] === true ||
+      compactionTasks.has(sessionId) ||
+      !getSession(sessionId)
+    )
   ) {
     return false
   }
@@ -898,11 +1180,26 @@ export const pinSessions = (ids: string[], pinned = true) => {
     if (session) {
       persist(id)
     } else {
-      void db.loadSession(id).then((loaded) => {
-        if (loaded) {
-          void db.saveSession({ ...loaded, pinned })
+      void db.setSessionPinned(id, pinned).then(
+        (updated) => {
+          if (!updated) {
+            // 会话已不存在（例如刚被删除）：移除过时的列表项，别把旧快照写回去。
+            set((state) => ({
+              sessions: state.sessions.filter((summary) => summary.id !== id),
+            }))
+          }
+        },
+        (error: unknown) => {
+          db.reportStorageError('pin session')(error)
+          set((state) => ({
+            sessions: sortSessions(
+              state.sessions.map((summary) =>
+                summary.id === id ? { ...summary, pinned: !pinned } : summary
+              )
+            ),
+          }))
         }
-      })
+      )
     }
   }
 }
@@ -913,7 +1210,7 @@ export const regenerateReply = (sessionId: string, messageId?: string, modeOverr
     return
   }
   const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
+  if (!session || getStreamController(sessionId) || sessionCompacting(sessionId)) {
     return
   }
   const path = getVisibleMessages(session)
@@ -931,7 +1228,9 @@ export const regenerateReply = (sessionId: string, messageId?: string, modeOverr
         ...fresh,
         model: previous.model ?? fresh.model,
         thinking: previous.thinking ?? fresh.thinking,
-        requestPreferences: { ...(previous.requestPreferences ?? fresh.requestPreferences), apiMode: 'standard' },
+        requestPreferences: (fresh.requestPreferences.externalModel || previous.requestPreferences?.externalModel) ? fresh.requestPreferences : {
+          ...(previous.requestPreferences ?? fresh.requestPreferences), apiMode: 'standard',
+        },
       }
     : fresh
   if (modeOverride === 'standard' && previous.error?.localMessage?.key === 'replySingleMessageLimit' &&
@@ -952,7 +1251,7 @@ export const editMessage = (sessionId: string, messageId: string, content: strin
     return false
   }
   const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
+  if (!session || getStreamController(sessionId) || sessionCompacting(sessionId)) {
     return false
   }
   const path = getVisibleMessages(session)
@@ -983,7 +1282,7 @@ export const selectMessageVersion = (sessionId: string, messageId: string) => {
   if (get().importingHistory || deletingSessions.has(sessionId)) {
     return
   }
-  if (getStreamController(sessionId)) {
+  if (getStreamController(sessionId) || sessionCompacting(sessionId)) {
     return
   }
   updateSession(sessionId, (session) => selectVersion(session, messageId))
@@ -996,7 +1295,7 @@ export const continueReply = (sessionId: string, messageId: string) => {
     return
   }
   const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
+  if (!session || getStreamController(sessionId) || sessionCompacting(sessionId)) {
     return
   }
   const path = getVisibleMessages(session)
@@ -1010,12 +1309,16 @@ export const continueReply = (sessionId: string, messageId: string) => {
   ) {
     return
   }
-  const { thinking, search } = useSettings.getState()
+  const { thinking, search, apiMode } = useSettings.getState()
+  const fresh = createReply()
+  const changedRoute = (previous.requestPreferences?.apiMode ?? 'extended') !== apiMode ||
+    previous.requestPreferences?.externalModel !== fresh.requestPreferences.externalModel
   const reply: AssistantMessage = {
     ...previous,
     // 未记录请求配置的回复，续写时使用默认模型和当前开关。
     model: previous.model ?? DEFAULT_MODEL,
     thinking: previous.thinking ?? thinking,
+    requestPreferences: changedRoute ? fresh.requestPreferences : previous.requestPreferences,
     search,
     status: 'pending',
     stopReason: undefined,
@@ -1034,7 +1337,7 @@ export const retryUpload = (sessionId: string, messageId: string) => {
     return
   }
   const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
+  if (!session || getStreamController(sessionId) || sessionCompacting(sessionId)) {
     return
   }
   const path = getVisibleMessages(session)
@@ -1149,7 +1452,12 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   }
 
   const pending = new Map<string, FileAttachment>()
-  for (const [user] of getContextRounds(request.history).toReversed()) {
+  // 已有检查点时，被摘要掉的历史不会再进入主请求或摘要请求，别为它们补传文件。
+  const contextRounds = getCompactionContext(
+    getContextRounds(request.history),
+    getSession(sessionId)?.compaction
+  ).rounds
+  for (const [user] of contextRounds.toReversed()) {
     for (const file of user.files) {
       if (!file.serverId && !serverIds.has(file.id) && !pending.has(file.id)) {
         pending.set(file.id, file)
@@ -1171,8 +1479,9 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
 
   // 用补齐后的会话重新取历史与提问，保证请求里都是 serverId
   const session = getSession(sessionId)
+  const byId = new Map(session?.messages.map((message) => [message.id, message]) ?? [])
   const resolve = <T extends Message>(message: T): T =>
-    (session?.messages.find((m) => m.id === message.id) as T | undefined) ?? message
+    (byId.get(message.id) as T | undefined) ?? message
   return {
     history: request.history.map(resolve),
     question: resolve(request.question),
@@ -1181,7 +1490,10 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
 }
 
 /** 本次请求实际会用到的服务端 file_id */
-const collectServerFileIds = (request: Request): Set<string> => {
+const collectServerFileIds = (
+  request: Request,
+  compaction?: SessionCompaction
+): Set<string> => {
   const ids = new Set<string>()
   const add = (files: FileAttachment[]) => {
     for (const file of files) {
@@ -1191,7 +1503,7 @@ const collectServerFileIds = (request: Request): Set<string> => {
     }
   }
   add(request.question.files)
-  for (const [user] of getContextRounds(request.history)) {
+  for (const [user] of getCompactionContext(getContextRounds(request.history), compaction).rounds) {
     add(user.files)
   }
   return ids
@@ -1216,12 +1528,12 @@ const reuploadInvalidatedFiles = (sessionId: string, request: Request, error: un
     return false
   }
   const mentioned = unsupportedImage ? [] : extractFileIds(error.message)
+  const session = getSession(sessionId)
   // 重试时原始快照里还是上一轮已被清掉的 serverId，先换成会话里的最新消息
   const targets =
     mentioned.length > 0
       ? new Set(mentioned)
-      : collectServerFileIds(refreshRequest(sessionId, request))
-  const session = getSession(sessionId)
+      : collectServerFileIds(refreshRequest(sessionId, request), session?.compaction)
   if (targets.size === 0 || !session) {
     return false
   }
@@ -1305,6 +1617,9 @@ const waitForRetry = (attempt: number, signal: AbortSignal) =>
 const streamReply = async (sessionId: string, initial: AssistantMessage, request: Request) => {
   const controller = new AbortController()
   const extended = initial.requestPreferences?.apiMode !== 'standard'
+  const settings = useSettings.getState()
+  const connection = extended ? undefined : connectionFor(settings, 'chat')
+  const apiKey = settings.apiKey ?? ''
   if (extended && !getSession(sessionId)?.title) {
     titleRequests.add(controller)
   }
@@ -1321,15 +1636,19 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   // 溢出恢复只试一次：DSH 的 maxOverflowRetries 默认 1，反复压缩没意义。
   const model = initial.model ?? DEFAULT_MODEL
   const preferences = initial.requestPreferences
+  let window = resolveWindow(model, preferences?.window ?? settings.contextWindowOverride, connection)
+  let outputCap = outputCapFor(window, connection)
+  let loweredOutput = false
   const envelope = {
     model,
     apiMode: preferences?.apiMode,
+    connection,
     system: preferences?.system ?? DEFAULT_SYSTEM_PROMPT,
     thinking: initial.thinking ?? false,
     search: initial.search ?? false,
     effort: preferences?.effort,
     safetyLevel: preferences?.safetyLevel ?? 'high' as const,
-    policy: { window: preferences?.window ?? resolveWindow(model, useSettings.getState().contextWindowOverride) },
+    policy: policyFor(window, outputCap),
   }
   let clientWeb = initial.clientWeb
   let compactedForOverflow = false
@@ -1339,7 +1658,11 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       let preparing = true
       let receivedContent = false
       try {
-        const prepared = await prepareFiles(sessionId, request, controller.signal)
+        if (connection && request.question.files.length > 0) {
+          preparing = false
+          throw new ApiError('protocol', { key: 'customChatTextOnly' })
+        }
+        const prepared = connection ? request : await prepareFiles(sessionId, request, controller.signal)
         preparing = false
         // 附件就绪后获取本轮信息；续写沿用原回答快照，重新生成的快照独立保存。
         const latestReminder = prepared.prefix
@@ -1348,19 +1671,32 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         reply = { ...reply, latestReminder }
         updateReply(sessionId, reply)
         persist(sessionId)
-        const apiKey = useSettings.getState().apiKey ?? ''
         if (!extended && envelope.search && !clientWeb && !request.prefix) {
-          clientWeb = await retrieveWeb(apiKey, prepared.question.content, controller.signal)
+          clientWeb = await retrieveWeb(apiKey, prepared.question.content, controller.signal, { search: connectionFor(settings, 'search'), fetch: connectionFor(settings, 'fetch') })
           reply = { ...reply, clientWeb }
           updateReply(sessionId, reply)
         }
         let compaction = getSession(sessionId)?.compaction
         // 发送前的自动压缩（DSH 官方机制）：压力逼近窗口上限时，先把较早的历史摘要成一条
         // checkpoint，只保留近期逐字上下文。失败不阻塞发送——退回整段发。
-        const window = envelope.policy.window
-        const evaluation = evaluateCompaction(getContextRounds(prepared.history), compaction, window)
+        const outgoingQuestion = appendWebContext(prepared.question.content, envelope.search ? clientWeb : undefined)
+        const evaluation = evaluateRequestContext(
+          getContextRounds(prepared.history), compaction, envelope.policy, envelope, outgoingQuestion, latestReminder
+        )
         logInfo('compaction', '自动压缩判定', evaluation)
-        if (evaluation.triggered) {
+        if (evaluation.triggered && !settings.autoCompactionEnabled) {
+          logInfo('compaction', '自动压缩已关闭，跳过自动摘要', {
+            sessionId,
+            pressure: evaluation.pressure,
+            threshold: evaluation.threshold,
+          })
+        }
+        if (
+          settings.autoCompactionEnabled &&
+          evaluation.triggered &&
+          !compactedForOverflow &&
+          !loweredOutput
+        ) {
           const session = getSession(sessionId)
           if (session !== undefined) {
             set((state) => ({ compacting: { ...state.compacting, [sessionId]: true } }))
@@ -1391,12 +1727,12 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             }
           }
         }
-        logInfo('chat', '发起请求', { model, rounds: getContextRounds(prepared.history).length, compaction: compaction !== undefined })
+        logInfo('chat', '发起请求', { provider: connection?.provider ?? 'deepseek', model: connection?.model ?? model, rounds: getContextRounds(prepared.history).length, compaction: compaction !== undefined })
         const messages = toRequestMessages(
           prepared.history,
           {
             ...prepared.question,
-            content: appendWebContext(prepared.question.content, envelope.search ? clientWeb : undefined),
+            content: outgoingQuestion,
           },
           prepared.prefix,
           initial.thinking ?? false,
@@ -1405,10 +1741,9 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           extended,
           extended && envelope.search
         )
-        const events = streamMessage(
-          useSettings.getState().apiKey ?? '',
-          {
+        const body = {
             model,
+            ...(outputCap ? { max_tokens: outputCap } : {}),
             system: envelope.system,
             messages,
             thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
@@ -1416,9 +1751,10 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             ...(extended ? { safety_check: { level: envelope.safetyLevel } } : {}),
             ...(extended && envelope.search ? { tools: serverTools() } : {}),
             ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
-          },
-          controller.signal
-        )
+          } as const
+        const events = connection
+          ? streamCompatibleChat(connection, body, controller.signal)
+          : streamMessage(apiKey, body, controller.signal)
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {
           receivedContent ||= event.type === 'content_block_start'
@@ -1489,7 +1825,28 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           getDraft(sessionId).text === '' && getDraft(sessionId).attachments.length === 0) {
           setDraftText(sessionId, request.question.content)
         }
-        if (!messageLimit && !compactedForOverflow && isContextOverflowError(error)) {
+        const overflow = !messageLimit && isContextOverflowError(error)
+        const measured = overflow && error instanceof ApiError &&
+          (error.status === 400 || error.status === 413) ? readContextOverflow(error) : undefined
+        if (measured && !receivedContent) {
+          window = Math.min(window, measured.window)
+          envelope.policy = policyFor(window, outputCap)
+          const remaining = measured.window - measured.input - 256
+          const completionIncludesReasoning = connection?.provider !== 'opencode' ||
+            (connection.protocol ?? openCodeProtocol(connection.model)) !== 'messages'
+          if (!loweredOutput && completionIncludesReasoning && outputCap === measured.output &&
+            remaining >= 2048 && remaining < measured.output) {
+            loweredOutput = true
+            outputCap = remaining
+            envelope.policy = policyFor(window, outputCap)
+            logInfo('compaction', '按服务端余量降低输出上限后重试', {
+              window: measured.window, input: measured.input, outputCap,
+            })
+            continue
+          }
+          logInfo('compaction', '服务端上下文用量', measured)
+        }
+        if (settings.autoCompactionEnabled && overflow && !receivedContent && !compactedForOverflow) {
           const session = getSession(sessionId)
           if (session !== undefined) {
             compactedForOverflow = true
@@ -1497,7 +1854,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             try {
               const result = await compactSession(
                 session,
-                useSettings.getState().apiKey ?? '',
+                apiKey,
                 controller.signal,
                 {
                   urgent: true,
@@ -1549,6 +1906,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             localMessage:
               messageLimit
                 ? { key: 'replySingleMessageLimit', params: messageLimit }
+                : overflow
+                ? { key: 'replyContextOverflow' }
                 : getFileErrorCode(error) === 'unsupportedImage'
                 ? { key: 'apiImageUnsupported' }
                 : error.localMessage,

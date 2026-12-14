@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useTranslate } from '../../i18n/index.js'
+import { Button } from '../base/Button.js'
 import { useIsMobile } from '../../app/viewport.js'
 import {
   buildMessageVersions,
@@ -31,6 +33,7 @@ import styles from './MessageList.module.css'
 
 /** 距底部小于该值时视为在底部，流式内容增长时跟随 */
 const STICKY_THRESHOLD = 40
+const MESSAGE_PAGE_SIZE = 24
 const EMPTY_VERSIONS: MessageVersions = { ids: [], index: -1 }
 
 export const MessageList = ({
@@ -42,19 +45,49 @@ export const MessageList = ({
   streaming: boolean
   footer: React.ReactNode
 }) => {
+  const t = useTranslate()
   const isMobile = useIsMobile()
   const scrollRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const stickyRef = useRef(true)
   const scrollTopRef = useRef(0)
   const restoreScrollRef = useRef<{ messageId: string; top: number } | null>(null)
-  const messages = getVisibleMessages(session)
+  const pageScroll = useRef<'top' | 'bottom' | null>(null)
+  const messages = useMemo(() => getVisibleMessages(session), [session])
   const jump = useChatStore((state) => state.messageJump)
   const handledJump = useRef<typeof jump>(null)
-  const targetId =
-    jump?.sessionId === session.id && messages.some((message) => message.id === jump.messageId)
-      ? jump.messageId
-      : undefined
+  const latestId = messages.at(-1)?.id
+  const targetIndex = jump?.sessionId === session.id
+    ? messages.findIndex((message) => message.id === jump.messageId)
+    : -1
+  const targetId = messages[targetIndex]?.id
+  const jumpEnd = targetIndex < 0 ? null : Math.min(messages.length, targetIndex + MESSAGE_PAGE_SIZE / 2 + 1)
+  // 搜索跳转要等目标进入可见分支后才定位；版本切换用 restoreScrollRef 标记待定位的消息。
+  // 两者都要保证目标所在页被渲染出来，不能被 latestId 变化重置回最新一页。
+  const jumpPending =
+    jump?.sessionId === session.id && targetIndex >= 0 && handledJump.current !== jump
+  const anchorId = restoreScrollRef.current?.messageId
+  const anchorIndex = anchorId ? messages.findIndex((message) => message.id === anchorId) : -1
+  const focusIndex = jumpPending ? targetIndex : anchorIndex
+  const focusEnd =
+    focusIndex < 0 ? null : Math.min(messages.length, focusIndex + MESSAGE_PAGE_SIZE / 2 + 1)
+  const [page, setPage] = useState(() => ({ jump, latestId, end: jumpEnd }))
+  if (page.jump !== jump || page.latestId !== latestId) {
+    setPage({ jump, latestId, end: focusIndex >= 0 ? focusEnd : null })
+  }
+  let pageEnd = Math.min(messages.length, page.end ?? messages.length)
+  let pageStart = Math.max(0, pageEnd - MESSAGE_PAGE_SIZE)
+  // 目标稍后才出现在可见分支（jump 与 latestId 都没再变化）时也要把它的那一页翻出来。
+  if (
+    focusIndex >= 0 &&
+    (focusIndex < pageStart || focusIndex >= pageEnd) &&
+    page.end !== focusEnd
+  ) {
+    setPage({ jump, latestId, end: focusEnd })
+    pageEnd = Math.min(messages.length, focusEnd ?? messages.length)
+    pageStart = Math.max(0, pageEnd - MESSAGE_PAGE_SIZE)
+  }
+  const pageMessages = messages.slice(pageStart, pageEnd)
   const [previousVersions, setPreviousVersions] = useState(() =>
     buildMessageVersions(session, new Map())
   )
@@ -65,7 +98,6 @@ export const MessageList = ({
   if (versions !== previousVersions) {
     setPreviousVersions(versions)
   }
-  const lastMessageId = messages.at(-1)?.id
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
     if (el && stickyRef.current) {
@@ -91,6 +123,13 @@ export const MessageList = ({
   useLayoutEffect(() => {
     const anchor = restoreScrollRef.current
     const scroll = scrollRef.current
+    if (scroll && pageScroll.current) {
+      stickyRef.current = pageScroll.current === 'bottom' && page.end === null
+      scroll.scrollTop = pageScroll.current === 'top' ? 0 : scroll.scrollHeight
+      scrollTopRef.current = scroll.scrollTop
+      pageScroll.current = null
+      return
+    }
     if (anchor && scroll) {
       const switcher = scroll.querySelector<HTMLElement>(
         `[data-message-version="${CSS.escape(anchor.messageId)}"]`
@@ -103,7 +142,7 @@ export const MessageList = ({
     }
     stickyRef.current = true
     scrollToBottom()
-  }, [session.id, lastMessageId, scrollToBottom])
+  }, [session.id, latestId, pageStart, pageEnd, page.end, scrollToBottom])
 
   useLayoutEffect(() => {
     const scroll = scrollRef.current
@@ -126,9 +165,9 @@ export const MessageList = ({
         { duration: 2400 }
       )
     }
-  }, [jump, targetId, isMobile])
+  }, [jump, targetId, pageStart, pageEnd, isMobile])
 
-  useEffect(closeSearchPanel, [session.id, lastMessageId])
+  useEffect(closeSearchPanel, [session.id, latestId])
 
   const selectVersion = useCallback(
     (messageId: string, anchorTop: number) => {
@@ -168,6 +207,12 @@ export const MessageList = ({
     return () => el.removeEventListener('scroll', onScroll)
   }, [isMobile, scrollToBottom])
 
+  const showPage = (end: number, edge: 'top' | 'bottom') => {
+    pageScroll.current = edge
+    restoreScrollRef.current = null
+    setPage({ jump, latestId, end: end >= messages.length ? null : end })
+  }
+
   const lastIndex = messages.length - 1
   const uploadRetryId = getUploadRetryId(messages, streaming)
   return (
@@ -175,8 +220,20 @@ export const MessageList = ({
       <div ref={isMobile ? undefined : scrollRef} className={styles.container}>
         <div ref={isMobile ? scrollRef : undefined} className={styles.scroll}>
           <div ref={contentRef} className={styles.column}>
-            {messages.map((message, index) =>
-              message.role === 'user' ? (
+            {pageStart > 0 && (
+              <div className={styles.pageControl}>
+                <Button
+                  variant="outlined"
+                  size="s"
+                  onClick={() => showPage(Math.max(MESSAGE_PAGE_SIZE, pageStart + 1), 'bottom')}
+                >
+                  {t('historyPageEarlier')}
+                </Button>
+              </div>
+            )}
+            {pageMessages.map((message, offset) => {
+              const index = pageStart + offset
+              return message.role === 'user' ? (
                 <UserMessage
                   key={message.id}
                   sessionId={session.id}
@@ -200,6 +257,24 @@ export const MessageList = ({
                   onSelectVersion={selectVersion}
                 />
               )
+            })}
+            {pageEnd < messages.length && (
+              <div className={styles.pageControl}>
+                <Button
+                  variant="outlined"
+                  size="s"
+                  onClick={() => showPage(pageEnd + MESSAGE_PAGE_SIZE - 1, 'top')}
+                >
+                  {t('historyPageLater')}
+                </Button>
+                <Button
+                  variant="outlined"
+                  size="s"
+                  onClick={() => showPage(messages.length, 'bottom')}
+                >
+                  {t('historyPageLatest')}
+                </Button>
+              </div>
             )}
           </div>
         </div>

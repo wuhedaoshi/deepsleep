@@ -165,7 +165,7 @@ final class DiagnosticSnapshot {
             current = parent instanceof View ? (View) parent : null;
             depth += 1;
         }
-        out.append(chain.isEmpty() ? "（无）" : String.join(" → ", chain)).append('\n');
+        out.append(chain.isEmpty() ? "（无）" : join(chain, " → ")).append('\n');
 
         // ② 窗口与层级
         View decor = activity.getWindow().getDecorView();
@@ -180,7 +180,7 @@ final class DiagnosticSnapshot {
         out.append("[snap] ③ 兄弟视图: ");
         List<String> siblings = new ArrayList<>();
         collectChildren(decor, 0, siblings, 0);
-        out.append(siblings.isEmpty() ? "（无）" : String.join(" | ", siblings)).append('\n');
+        out.append(siblings.isEmpty() ? "（无）" : join(siblings, " | ")).append('\n');
 
         // ④ 绘制与回调状态
         out.append("[snap] ④ 绘制: drawCount=").append(drawCount)
@@ -522,6 +522,18 @@ final class DiagnosticSnapshot {
             }
         }
         return sampled == 0 ? 0 : nonWhite * 1000 / sampled;
+    }
+
+    /** String.join 是 API 26；minSdk 21 的低版本诊断采集也要能跑。 */
+    private static String join(List<String> parts, String separator) {
+        StringBuilder builder = new StringBuilder();
+        for (int i = 0; i < parts.size(); i += 1) {
+            if (i > 0) {
+                builder.append(separator);
+            }
+            builder.append(parts.get(i));
+        }
+        return builder.toString();
     }
 
 }

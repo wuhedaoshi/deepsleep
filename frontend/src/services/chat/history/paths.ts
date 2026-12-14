@@ -42,6 +42,9 @@ export const sessionFilesDir = (sessionId: string): string =>
 export const attachmentEntryPath = (sessionId: string, fileId: string, name: string): string =>
   `${sessionFilesDir(sessionId)}${safePathSegment(fileId)}_${safePathSegment(name)}`.normalize('NFC')
 
+/** 本地快照根部的附件路径映射：键 `<sessionId>/<fileId>` → ZIP 条目名 */
+export const LOCAL_ATTACHMENTS_MAP = 'local_attachments.json'
+
 /** 从条目名解析会话 id；不是会话 JSON 时返回 null */
 export const parseSessionPath = (path: string): string | null => {
   const matched = /^chat_sessions\/([^/]+)\.json$/.exec(path)

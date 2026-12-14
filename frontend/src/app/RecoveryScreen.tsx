@@ -65,8 +65,7 @@ export const RecoveryScreen = () => {
       <div style={{ maxWidth: 640, margin: '0 auto' }}>
         <h1 style={{ fontSize: 19, margin: '0 0 10px' }}>启动没走完，先停在这里</h1>
         <p style={{ margin: '0 0 14px', color: '#9ca3af' }}>
-          最近连续 {failures} 次启动异常中断（多半是加载历史时内存不够或被系统回收）。
-          这一页刻意不加载任何历史数据，所以一定能打开。
+          最近连续 {failures} 次未完成启动。你可以先重试或导出日志。这一页会保留现有会话。
         </p>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 18 }}>

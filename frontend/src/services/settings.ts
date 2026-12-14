@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { normalizeConnection, normalizeCustomProvider, type CustomProvider, services, type Connection, type Connections, type Service } from './api/connections.js'
 import {
   DEFAULT_SYSTEM_PROMPT,
   type ApiMode,
@@ -18,6 +19,11 @@ export type ThemePreference = 'light' | 'dark' | 'system'
 export type PromptPreset = { id: string; name: string; text: string }
 
 type Settings = {
+  connections: Connections
+  /** 用户明确选过默认 DeepSeek 的服务；导入配置时不能用旧快照覆盖这些显式选择。 */
+  explicitDefaults: Service[]
+  providerKeys: Record<string, string>
+  customProviders: CustomProvider[]
   model: ChatModel
   apiMode: ApiMode
   thinkingEffort: ThinkingEffort
@@ -32,6 +38,9 @@ type Settings = {
   thinking: boolean
   search: boolean
   siderCollapsed: boolean
+  autoBackupEnabled: boolean
+  /** 对话接近窗口时是否自动摘要较早历史；关闭后仍可手动压缩 */
+  autoCompactionEnabled: boolean
   /** 回车键行为：发送，还是换行（换行时用 Ctrl/⌘+Enter 发送） */
   enterKey: EnterKeyBehavior
   /** null 沿用模型默认，避免升级后把旧默认值固化成本机覆盖。 */
@@ -39,6 +48,10 @@ type Settings = {
 }
 
 const KEYS = {
+  connections: 'deepsleep:service-connections',
+  explicitDefaults: 'deepsleep:explicit-defaults',
+  providerKeys: 'deepsleep:provider-keys',
+  customProviders: 'deepsleep:custom-providers',
   apiKey: 'deepsleep:api-key',
   model: 'deepsleep:model',
   apiMode: 'deepsleep:api-mode',
@@ -52,6 +65,8 @@ const KEYS = {
   thinking: 'deepsleep:thinking',
   search: 'deepsleep:search',
   siderCollapsed: 'deepsleep:sider-collapsed',
+  autoBackupEnabled: 'deepsleep:auto-backup-enabled',
+  autoCompactionEnabled: 'deepsleep:auto-compaction-enabled',
   enterKey: 'deepsleep:enter-key',
   contextWindowOverride: 'deepsleep:context-window-override',
 } as const
@@ -77,6 +92,51 @@ const write = (key: string, value: string | null) => {
 }
 
 /** 位置选择模式跟随浏览器语言，与应用内选择的界面语言无关。 */
+const readCustomProviders = (): CustomProvider[] => {
+  try {
+    const stored = JSON.parse(read(KEYS.customProviders) ?? '[]')
+    return Array.isArray(stored) ? stored.map(normalizeCustomProvider).filter((item): item is CustomProvider => item !== null) : []
+  } catch {
+    return []
+  }
+}
+
+const readProviderKeys = (): Record<string, string> => {
+  try {
+    const stored = JSON.parse(read(KEYS.providerKeys) ?? '{}')
+    return Object.fromEntries(['opencode', 'siliconflow', 'tavily'].flatMap((id) =>
+      typeof stored?.[id] === 'string' ? [[id, stored[id]]] : []
+    ))
+  } catch {
+    return {}
+  }
+}
+
+const readConnections = (): Connections => {
+  try {
+    const saved = JSON.parse(read(KEYS.connections) ?? '{}')
+    const connections: Connections = {}
+    for (const service of services) {
+      const connection = normalizeConnection(service, saved?.[service])
+      if (connection) {connections[service] = connection}
+    }
+    return connections
+  } catch {
+    return {}
+  }
+}
+
+const readExplicitDefaults = (): Service[] => {
+  try {
+    const stored: unknown = JSON.parse(read(KEYS.explicitDefaults) ?? '[]')
+    return Array.isArray(stored)
+      ? services.filter((service) => stored.includes(service))
+      : []
+  } catch {
+    return []
+  }
+}
+
 export const isChineseBrowser = (): boolean =>
   (typeof navigator === 'undefined' ? 'zh' : navigator.language).toLowerCase().startsWith('zh')
 
@@ -153,6 +213,10 @@ const initialEffort = (): ThinkingEffort => {
 }
 
 export const useSettings = create<Settings>(() => ({
+  connections: readConnections(),
+  explicitDefaults: readExplicitDefaults(),
+  providerKeys: readProviderKeys(),
+  customProviders: readCustomProviders(),
   apiKey: read(KEYS.apiKey),
   apiMode: read(KEYS.apiMode) === 'standard' ? 'standard' : 'extended',
   model: read(KEYS.model) === 'deepseek-v4-pro' ? 'deepseek-v4-pro' : 'deepseek-flash',
@@ -166,9 +230,22 @@ export const useSettings = create<Settings>(() => ({
   thinking: read(KEYS.thinking) === 'true',
   search: read(KEYS.search) === 'true',
   siderCollapsed: read(KEYS.siderCollapsed) === 'true',
+  autoBackupEnabled: read(KEYS.autoBackupEnabled) === 'true',
+  // 旧版本没有这个键：默认开启，保持升级前后的自动压缩行为一致。
+  autoCompactionEnabled: read(KEYS.autoCompactionEnabled) !== 'false',
   enterKey: initialEnterKey(),
   contextWindowOverride: normalizeContextWindow(Number(read(KEYS.contextWindowOverride))),
 }))
+
+export const setAutoBackupEnabled = (autoBackupEnabled: boolean) => {
+  write(KEYS.autoBackupEnabled, String(autoBackupEnabled))
+  useSettings.setState({ autoBackupEnabled })
+}
+
+export const setAutoCompactionEnabled = (autoCompactionEnabled: boolean) => {
+  write(KEYS.autoCompactionEnabled, String(autoCompactionEnabled))
+  useSettings.setState({ autoCompactionEnabled })
+}
 
 export const setLocale = (locale: Locale) => {
   write(KEYS.locale, locale)
@@ -189,6 +266,52 @@ export const setThemePreference = (themePreference: ThemePreference) => {
 export const setTtsVoice = (ttsVoice: TtsVoice) => {
   write(KEYS.ttsVoice, ttsVoice)
   useSettings.setState({ ttsVoice })
+}
+
+export const setProviderKey = (provider: 'opencode' | 'siliconflow' | 'tavily', key: string) => {
+  const state = useSettings.getState()
+  const providerKeys = { ...state.providerKeys, [provider]: key }
+  write(KEYS.providerKeys, JSON.stringify(providerKeys))
+  useSettings.setState({ providerKeys })
+}
+
+export const saveCustomProvider = (value: CustomProvider) => {
+  const provider = normalizeCustomProvider(value)
+  if (!provider) {
+    return false
+  }
+  const previous = useSettings.getState().customProviders
+  const customProviders = previous.some((item) => item.id === provider.id)
+    ? previous.map((item) => item.id === provider.id ? provider : item)
+    : [...previous, provider]
+  write(KEYS.customProviders, JSON.stringify(customProviders))
+  const connections = { ...useSettings.getState().connections }
+  for (const service of services) {
+    const connection = connections[service]
+    if (connection?.profileId === provider.id) {
+      connections[service] = { ...connection, base: provider.base, key: provider.key }
+    }
+  }
+  write(KEYS.connections, JSON.stringify(connections))
+  useSettings.setState({ customProviders, connections })
+  return true
+}
+
+export const setConnection = (service: Service, value: Connection | null) => {
+  const connection = value && normalizeConnection(service, value)
+  if (value && !connection) {return false}
+  const state = useSettings.getState()
+  const connections = { ...state.connections, [service]: connection ?? undefined }
+  // 选回 DeepSeek 也是一次明确选择：记下来，旧备份的配置不能在恢复时悄悄换掉它。
+  const explicitDefaults = connection
+    ? state.explicitDefaults.filter((item) => item !== service)
+    : state.explicitDefaults.includes(service)
+      ? state.explicitDefaults
+      : [...state.explicitDefaults, service]
+  write(KEYS.connections, JSON.stringify(connections))
+  write(KEYS.explicitDefaults, JSON.stringify(explicitDefaults))
+  useSettings.setState({ connections, explicitDefaults })
+  return true
 }
 
 export const setApiKey = (apiKey: string | null) => {
@@ -283,4 +406,66 @@ export const selectedSystemPrompt = ({
 export const setApiMode = (apiMode: ApiMode) => {
   write(KEYS.apiMode, apiMode)
   useSettings.setState({ apiMode })
+}
+
+/** Credentials are never placed in the chat archive. */
+export const exportProviderSnapshot = () => {
+  const { customProviders, connections } = useSettings.getState()
+  return {
+    version: 1,
+    providers: customProviders.map(({ id, name, kind, base }) => ({ id, name, kind, base })),
+    assignments: Object.fromEntries(services.flatMap((service) => {
+      const entry = connections[service]
+      if (!entry) {
+        return []
+      }
+      const { provider, base, model, profileId, protocol, effort, contextWindow, maxOutput } = entry
+      return [[service, { provider, base, model, profileId, protocol, effort, contextWindow, maxOutput }]]
+    })),
+  }
+}
+
+export const restoreProviderSnapshot = (
+  snapshot: unknown,
+  options: { preserveExplicitDefaults?: boolean } = {}
+) => {
+  if (typeof snapshot !== 'object' || !snapshot || !('version' in snapshot) || snapshot.version !== 1) {
+    return false
+  }
+  if (!('assignments' in snapshot) || !snapshot.assignments || typeof snapshot.assignments !== 'object') {
+    return false
+  }
+  const current = useSettings.getState()
+  if ('providers' in snapshot && Array.isArray(snapshot.providers)) {
+    for (const entry of snapshot.providers.slice(0, 100)) {
+      if (!entry || typeof entry !== 'object') {
+        continue
+      }
+      // A backup may supply a missing profile but must not redirect an existing credential.
+      if (!current.customProviders.some((saved) => saved.id === entry.id)) {
+        saveCustomProvider({ id: entry.id, name: entry.name, kind: entry.kind, base: entry.base, key: '' })
+      }
+    }
+  }
+  const entries = snapshot.assignments as Partial<Record<Service, Connection>>
+  for (const service of services) {
+    const entry = entries[service]
+    if (
+      !entry ||
+      current.connections[service] ||
+      (options.preserveExplicitDefaults === true &&
+        current.explicitDefaults.includes(service))
+    ) {
+      continue
+    }
+    if (entry.provider === 'custom') {
+      // Review a restored custom profile and deliberately assign it before sending chats.
+      continue
+    }
+    const key = current.providerKeys[entry.provider]
+    if (key) {
+      setConnection(service, { ...entry, key })
+    }
+  }
+  return true
 }

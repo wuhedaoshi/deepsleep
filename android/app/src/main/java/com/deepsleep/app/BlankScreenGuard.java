@@ -111,7 +111,7 @@ final class BlankScreenGuard {
     }
 
     private void measure(final String reason) {
-        if (!busy.compareAndSet(false, true)) {
+        if (disposed || !activity.hasWindowFocus() || !web.isShown() || !busy.compareAndSet(false, true)) {
             return;
         }
         askTextLength(new TextCallback() {

@@ -36,11 +36,12 @@ const threshold = getThresholdTokens(windowSize)
 assert.equal(threshold, 201_696)
 assert.equal(getThresholdTokens(1_400_000), 1_120_000)
 for (const invalid of [null, NaN, Infinity, -1, 0, 98_304]) {
-  assert.equal(resolveWindow(DEFAULT_MODEL, invalid), 1_000_000)
+  assert.equal(resolveWindow(DEFAULT_MODEL, invalid), 1_048_576)
 }
 assert.equal(resolveWindow(DEFAULT_MODEL, 98_305), 98_305)
 assert.equal(resolveWindow(DEFAULT_MODEL, windowSize), windowSize)
-assert.equal(resolveWindow(DEFAULT_MODEL, 1_400_000), 1_400_000)
+assert.equal(resolveWindow(DEFAULT_MODEL, 1400000), 1048576)
+assert.equal(resolveWindow(DEFAULT_MODEL, null, {contextWindow:64000}),64000)
 console.log('PASS 1 windows: 300000 -> 201696; 1400000 -> 1120000; invalid overrides -> default')
 
 for (const window of [windowSize, 1_400_000]) {
@@ -85,7 +86,10 @@ assert.equal(evaluateCompaction([], undefined, windowSize).reason, 'no-usage-and
 assert.equal(evaluateCompaction([long[0]], undefined, windowSize).reason, 'nothing-to-compact')
 console.log(`PASS 4 missing/all-zero usage: source=estimate, pressure=${estimated.pressure}, triggered=true`)
 
+const screenshotOverflow = "This model's maximum context length is 1048576 tokens. However, you requested 1106215 tokens (1040179 in the messages, 66036 in the completion). Please reduce the length of the messages."
 let mockMode = 'ok'
+/** 摘要流收尾时的 stop_reason；用来确认未完成状态不会被当成合格摘要。 */
+let summaryStop = 'end_turn'
 const requests = []
 globalThis.fetch = async (_url, init) => {
   const body = JSON.parse(init.body)
@@ -97,7 +101,17 @@ globalThis.fetch = async (_url, init) => {
   }
   if (!isSummary && mockMode === 'overflow') {
     mockMode = 'ok'
-    return new Response(JSON.stringify({ error: { message: 'context window exceeded' } }), { status: 400 })
+    return new Response(JSON.stringify({ error: { message: screenshotOverflow } }), { status: 400 })
+  }
+  if (!isSummary && mockMode === 'lower-cap') {
+    mockMode = 'ok'
+    const error = "This model's maximum context length is 1048576 tokens. However, you requested 1072947 tokens (1040179 in the messages, 32768 in the completion)."
+    assert.equal(body.max_tokens, 32768)
+    return new Response(JSON.stringify({ error: { message: error } }), { status: 400 })
+  }
+  if (isSummary && mockMode === 'summary-overflow') {
+    mockMode = 'ok'
+    return new Response(JSON.stringify({ error: { message: screenshotOverflow } }), { status: 400 })
   }
   if (isSummary && mockMode === 'request') throw new Error('mock summary failure')
   const text = isSummary ? (mockMode === 'empty-summary' ? '' : '已完成前序工作，继续当前任务。') : '正常回答'
@@ -105,7 +119,7 @@ globalThis.fetch = async (_url, init) => {
     { type: 'message_start', message: { usage: usage(10) } },
     { type: 'content_block_start', index: 0, content_block: { type: 'text', text } },
     { type: 'content_block_stop', index: 0 },
-    { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: usage(100) },
+    { type: 'message_delta', delta: { stop_reason: isSummary ? summaryStop : 'end_turn' }, usage: usage(100) },
     { type: 'message_stop' },
   ]
   return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'Content-Type': 'text/event-stream' } })
@@ -316,3 +330,145 @@ for (const { body } of requests) {
   for (const field of ['tools', 'safety_check', 'title']) assert.equal(field in body, false)
 }
 console.log('PASS API modes: per-message limit, draft restoration, explicit standard retry, and standard compaction')
+
+requests.length = 0
+mockMode = 'summary-overflow'
+const reduced = await compactSession(session('summary-overflow', long), 'mock', undefined, {
+  ...compactOptions, urgent: true,
+})
+assert.equal(requests.length, 2)
+assert(requests[1].body.messages.length < requests[0].body.messages.length)
+assert.equal(reduced.upToMessageId, 'a2')
+assert.equal(evaluateCompaction([round(1, 80000), round(2, 80000)], undefined, windowSize, COMPACTION_POLICY, 100000).triggered, true)
+console.log('PASS screenshot overflow, smaller summary retry, and current message pressure')
+
+const { readContextOverflow } = await import('../src/services/chat/compaction.ts')
+assert.deepEqual(readContextOverflow(screenshotOverflow), { window:1048576,input:1040179,output:66036 })
+assert.equal(readContextOverflow(screenshotOverflow.replace('1106215','1006215')), undefined)
+requests.length = 0
+mockMode = 'lower-cap'
+await seed('lower-cap', [round('small-history', 10)])
+await send('lower-cap')
+assert.deepEqual(requests.map(({isSummary, body}) => [isSummary, body.max_tokens]), [[false,32768],[false,8141]])
+console.log('PASS confirmed provider overflow retries once with a smaller wire output cap')
+
+const { evaluateRequestContext, policyFor } = await import('../src/services/chat/compaction.ts')
+const route = { model:DEFAULT_MODEL, apiMode:'standard', system:'system', thinking:false, search:false }
+const large = [round('old-sample', 800000), round('last-sample', 600000, 170000)]
+Object.assign(large[1][1], { model:DEFAULT_MODEL, thinking:false, search:false,
+  requestPreferences:{ apiMode:'standard', system:'system' } })
+const baseline = evaluateRequestContext(large, undefined, policyFor(1048576), route, '')
+const withDraft = evaluateRequestContext(large, undefined, policyFor(1048576), route, 'draft')
+assert.equal(baseline.source, 'estimate')
+assert(baseline.pressure > 1000000)
+assert(withDraft.pressure > baseline.pressure)
+console.log('PASS a stale 170K sample cannot mask a 1M estimated request surface')
+
+// —— 1.3.32 修复：摘要结束状态、压缩确认预览、确认流程与清除检查点 ——
+setContextWindowOverride(windowSize)
+const { previewManualCompaction, CompactionError } = await import('../src/services/chat/compaction.ts')
+const preview = previewManualCompaction(session('preview', long), {
+  window: windowSize,
+  policy: policyFor(windowSize),
+})
+assert(preview)
+assert.equal(preview.rounds, 3)
+assert.equal(preview.keptRounds, 1)
+assert.equal(preview.source, 'estimate')
+assert.equal(preview.replacesExisting, false)
+assert.equal(preview.threshold, getThresholdTokens(windowSize))
+const previewWithCheckpoint = previewManualCompaction(session('preview-2', [...long, round(5)], checkpoint), {
+  window: windowSize,
+  policy: policyFor(windowSize),
+})
+assert(previewWithCheckpoint)
+assert.equal(previewWithCheckpoint.rounds, 1)
+assert.equal(previewWithCheckpoint.keptRounds, 1)
+assert.equal(previewWithCheckpoint.replacesExisting, true)
+console.log('PASS preview: summarized/kept rounds, pressure source, replacesExisting')
+
+for (const reason of ['refusal', 'pause_turn', 'tool_use']) {
+  requests.length = 0
+  summaryStop = reason
+  await assert.rejects(
+    compactSession(session(`stop-${reason}`, long), 'mock', undefined, compactOptions),
+    (error) => error instanceof CompactionError && error.reason === 'incomplete'
+  )
+}
+summaryStop = 'end_turn'
+console.log('PASS summary ending: refusal/pause_turn/tool_use rejected as incomplete')
+
+const storeApi = await import('../src/services/chat/store.ts')
+requests.length = 0
+await seed('confirm', long)
+assert.equal(storeApi.requestCompaction('confirm'), true)
+assert.equal(useChatStore.getState().compactionPrompt?.sessionId, 'confirm')
+assert.equal(useChatStore.getState().compactionPrompt?.preview.rounds, 3)
+await new Promise((resolve) => setTimeout(resolve, 30))
+assert.equal(requests.length, 0)
+storeApi.closeCompactionPrompt()
+assert.equal(useChatStore.getState().compactionPrompt, null)
+assert.equal(requests.length, 0)
+assert.equal(storeApi.requestCompaction('confirm'), true)
+storeApi.confirmCompaction()
+assert.equal(useChatStore.getState().compactionPrompt, null)
+for (let i = 0; i < 500 && useChatStore.getState().compacting.confirm !== false; i += 1) {
+  await new Promise((resolve) => setTimeout(resolve, 10))
+}
+assert.equal(useChatStore.getState().compacting.confirm, false)
+assert.equal(requests.length, 1)
+assert.equal(requests[0].isSummary, true)
+assert.equal(useChatStore.getState().sessionCache.confirm.compaction?.upToMessageId, 'a3')
+await new Promise((resolve) => setTimeout(resolve, 20))
+assert.equal(storeApi.requestCompaction('confirm'), true)
+assert.equal(useChatStore.getState().compactionPrompt?.preview, null)
+storeApi.closeCompactionPrompt()
+assert.equal(await storeApi.clearCompaction('confirm'), true)
+assert.equal(useChatStore.getState().sessionCache.confirm.compaction, undefined)
+console.log('PASS manual compaction: preview without request, cancel, confirm once, checkpoint persisted, restore clears it')
+
+requests.length = 0
+setDraftText(null, '/compact')
+const sessionCount = useChatStore.getState().sessions.length
+assert.equal(sendMessage(null), false)
+assert.equal(useChatStore.getState().sessions.length, sessionCount)
+assert.equal(requests.length, 0)
+setDraftText(null, '')
+console.log('PASS /compact in a new conversation is a local no-op (no session, no request)')
+
+// —— 自动压缩开关：关闭后阈值自动压缩与溢出恢复都不触发，手动压缩仍可用 ——
+const { setAutoCompactionEnabled } = await import('../src/services/settings.ts')
+setContextWindowOverride(windowSize)
+assert.equal(useSettings.getState().autoCompactionEnabled, true)
+setAutoCompactionEnabled(false)
+assert.equal(useSettings.getState().autoCompactionEnabled, false)
+assert.equal(storage.get('deepsleep:auto-compaction-enabled'), 'false')
+requests.length = 0
+mockMode = 'ok'
+await seed('auto-off', long)
+await send('auto-off')
+assert.deepEqual(requests.map(({ isSummary }) => isSummary), [false])
+assert.equal(useChatStore.getState().sessionCache['auto-off'].compaction, undefined)
+assert.equal(await compactNow('auto-off'), 'done')
+assert.equal(
+  useChatStore.getState().sessionCache['auto-off'].compaction?.summary,
+  '已完成前序工作，继续当前任务。'
+)
+requests.length = 0
+mockMode = 'overflow'
+await seed('overflow-off', long.slice(0, 2))
+await send('overflow-off')
+assert.deepEqual(requests.map(({ isSummary }) => isSummary), [false])
+assert.equal(useChatStore.getState().sessionCache['overflow-off'].compaction, undefined)
+mockMode = 'ok'
+setAutoCompactionEnabled(true)
+assert.equal(useSettings.getState().autoCompactionEnabled, true)
+assert.equal(storage.get('deepsleep:auto-compaction-enabled'), 'true')
+requests.length = 0
+await seed('auto-on', long)
+await send('auto-on')
+assert.deepEqual(requests.map(({ isSummary }) => isSummary), [true, false])
+assert.equal(useChatStore.getState().sessionCache['auto-on'].compaction?.lastRoundId, 'a4')
+console.log(
+  'PASS auto compaction switch: off skips threshold/overflow auto summaries, manual still works, on restores behavior'
+)

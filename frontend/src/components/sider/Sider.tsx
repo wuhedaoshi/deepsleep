@@ -72,6 +72,10 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
 
   const [deletePending, setDeletePending] = useState(false)
 
+  const [batchConfirmIds, setBatchConfirmIds] = useState<string[] | null>(null)
+
+  const [batchDeletePending, setBatchDeletePending] = useState(false)
+
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>
     const refresh = () => {
@@ -218,9 +222,7 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
             className={styles.selectBarDelete}
             disabled={selected.size === 0}
             onClick={() => {
-              void Promise.all([...selected].map((id) => removeSession(id)))
-              setSelected(new Set())
-              setSelecting(false)
+              setBatchConfirmIds([...selected])
             }}
           >
             <IconTrashOutline16 />
@@ -286,6 +288,57 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
           }
         >
           {t('deleteSessionWithFilesDescription')}
+        </Modal>
+      ) : null}
+      {batchConfirmIds ? (
+        <Modal
+          title={t('batchDeleteConfirmTitle')}
+          onClose={() => {
+            if (!batchDeletePending) {
+              setBatchConfirmIds(null)
+            }
+          }}
+          footer={
+            <>
+              <Button
+                variant="outlined"
+                disabled={batchDeletePending}
+                onClick={() => setBatchConfirmIds(null)}
+              >
+                {t('cancel')}
+              </Button>
+              <Button
+                variant="danger"
+                disabled={batchDeletePending}
+                onClick={async () => {
+                  const ids = batchConfirmIds
+                  setBatchDeletePending(true)
+                  try {
+                    const results = await Promise.all(
+                      ids.map(async (id) => ({ id, deleted: await removeSession(id) }))
+                    )
+                    const failed = results.filter((item) => !item.deleted).map((item) => item.id)
+                    if (failed.length === 0) {
+                      setBatchConfirmIds(null)
+                      setSelected(new Set())
+                      setSelecting(false)
+                    } else {
+                      showToast({ key: 'sessionDeleteFailed', type: 'error' })
+                      // 保留失败项供重试，已删除的从选中集合移除。
+                      setSelected(new Set(failed))
+                      setBatchConfirmIds(failed)
+                    }
+                  } finally {
+                    setBatchDeletePending(false)
+                  }
+                }}
+              >
+                {t('delete')}
+              </Button>
+            </>
+          }
+        >
+          {t('batchDeleteConfirmDescription', { count: batchConfirmIds.length })}
         </Modal>
       ) : null}
     </div>

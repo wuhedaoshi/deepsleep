@@ -14,7 +14,7 @@
 import type { AssistantMessage, Message, ReplyBlock, Session, UserMessage } from '../types.js'
 import { normalizeSession } from '../branches.js'
 import { BackupError } from './errors.js'
-import { attachmentEntryPath, readSessionId, safePathSegment } from './paths.js'
+import { attachmentEntryPath, LOCAL_ATTACHMENTS_MAP, readSessionId, safePathSegment } from './paths.js'
 import { ownedBytes } from './zip.js'
 
 const FORMAT_VERSION = 3
@@ -23,6 +23,8 @@ const SLICE = 1 << 20
 
 export type ExportSource = {
   sessions: AsyncIterable<Session>
+  localSnapshot?: boolean
+  providerSnapshot?: unknown
   /** 读附件原件；返回 undefined 表示本地没有原件，导出里就不带这个文件 */
   file: (id: string) => Promise<Blob | undefined>
 }
@@ -533,6 +535,46 @@ const findCurrentLeaf = (session: Session, idOf: Map<string, number>): number =>
 }
 
 /**
+ * 本地快照的附件条目名：每个 (sessionId,fileId) 唯一。
+ *
+ * 官方路径规则会把 `f_a` + `b_c.txt` 与 `f_a_b` + `c.txt` 拼成同一个条目，
+ * 私有快照必须无损往返，所以冲突时加序号后缀；实际路径通过 ZIP 根部的映射文件精确回绑。
+ */
+const localAttachmentEntries = (
+  session: Session,
+  usedPaths: Set<string>
+): { id: string; path: string }[] => {
+  const entries: { id: string; path: string }[] = []
+  const seenIds = new Set<string>()
+  for (const message of session.messages) {
+    if (message.role !== 'user') {
+      continue
+    }
+    for (const file of message.files) {
+      if (seenIds.has(file.id)) {
+        continue
+      }
+      seenIds.add(file.id)
+      const base = attachmentEntryPath(session.id, file.id, file.name)
+      let candidate = base
+      let suffix = 2
+      const slash = base.lastIndexOf('/')
+      const dot = base.lastIndexOf('.')
+      const hasExtension = dot > slash
+      const stem = hasExtension ? base.slice(0, dot) : base
+      const ext = hasExtension ? base.slice(dot) : ''
+      while (usedPaths.has(candidate)) {
+        candidate = `${stem}_${suffix}${ext}`
+        suffix += 1
+      }
+      usedPaths.add(candidate)
+      entries.push({ id: file.id, path: candidate })
+    }
+  }
+  return entries
+}
+
+/**
  * 以官方 v3 格式流式写出归档。顺序沿用官方的物理布局：
  * `manifest` → 各会话 JSON（紧跟自己的附件）→ `chat_session_index.json`。
  * 旧版导入器依赖这个顺序（manifest 必须第一个、会话早于 index、图片晚于会话）。
@@ -595,7 +637,9 @@ export const exportArchiveTo = async (source: ExportSource, sink: ChunkSink): Pr
     }
   }
 
-  await addJson('manifest.json', { export_format_version: FORMAT_VERSION })
+  await addJson('manifest.json', source.localSnapshot
+    ? { export_format_version: 4, sessions_format: 'local-v1' }
+    : { export_format_version: FORMAT_VERSION })
 
   // ZIP32 的硬上限：条目数不能到 65535（留出余量给 manifest 与索引），
   // 单条目与总大小也不能超过 4 GiB。超了 aborted 出来的包是坏的，所以提前拒绝。
@@ -605,8 +649,15 @@ export const exportArchiveTo = async (source: ExportSource, sink: ChunkSink): Pr
   let totalBytes = 0
 
   const index: Json[] = []
+  const localAttachments: Record<string, string> = {}
+  const usedLocalPaths = new Set<string>()
   for await (const session of source.sessions) {
-    const { json, files } = sessionJson(session)
+    const { json, files } = source.localSnapshot
+      ? {
+          json: session,
+          files: localAttachmentEntries(session, usedLocalPaths),
+        }
+      : sessionJson(session)
     const sessionBytes = JSON.stringify(json).length
     totalBytes += sessionBytes
     if (entryCount + files.length + 2 > MAX_ENTRIES || totalBytes > MAX_TOTAL_BYTES) {
@@ -640,10 +691,26 @@ export const exportArchiveTo = async (source: ExportSource, sink: ChunkSink): Pr
       await addBlob(file.path, blob)
       entryCount += 1
       totalBytes += blob.size
+      if (source.localSnapshot) {
+        localAttachments[`${session.id}/${file.id}`] = file.path
+      }
     }
   }
   // 索引最后写：官方与旧版导入器都要求会话 JSON 早于它。
   await addJson('chat_session_index.json', index)
+  if (source.localSnapshot) {
+    const mappingBytes = new TextEncoder().encode(JSON.stringify(localAttachments)).length
+    if (entryCount + 1 > MAX_ENTRIES || totalBytes + mappingBytes > MAX_TOTAL_BYTES) {
+      throw new BackupError('backupTooLarge')
+    }
+    // 映射进 ZIP 根：条目名按条目类型解析时，它既不是会话正文也不是附件。
+    await addJson(LOCAL_ATTACHMENTS_MAP, localAttachments)
+    entryCount += 1
+    totalBytes += mappingBytes
+  }
+  if (source.providerSnapshot) {
+    await addJson('deepsleep-provider-settings.json', source.providerSnapshot)
+  }
   zip.end()
   await check()
 }

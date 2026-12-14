@@ -1,6 +1,10 @@
+import { exportProviderSnapshot, restoreProviderSnapshot, setAutoBackupEnabled, useSettings } from '../settings.js'
+import { hasPrivateBackups, latestPrivateBackup, openPrivateBackup, savePrivateBackup } from './privateBackup.js'
+import { ZipArchive, type ZipSource } from './history/zip.js'
 import { formatDate } from '../../utils/format.js'
 import { errorSummary, logError, logInfo } from '../log.js'
 import * as db from './db.js'
+import { BackupError } from './history/errors.js'
 import type { ImportOptions, ImportProgress, ImportResult } from './history/importArchive.js'
 import { replaceHistory, replaceHistoryProgressively, useChatStore } from './store.js'
 import type { Session } from './types.js'
@@ -29,6 +33,34 @@ export type ExportOutcome = {
   blob?: Blob
 }
 
+const exportZip = async (
+  name: string,
+  source: import('./history/exportArchive.js').ExportSource
+): Promise<ExportOutcome> => {
+  const { canSaveToDisk, saveArchive } = await import('./history/archiveSink.js')
+  const { exportArchive, exportArchiveTo } = await import('./history/exportArchive.js')
+  if (canSaveToDisk()) {
+    return { name, path: await saveArchive(name, (sink) => exportArchiveTo(source, sink)) }
+  }
+  return { name, blob: await exportArchive(source) }
+}
+
+export const exportProviderBackup = (): Promise<ExportOutcome> =>
+  enqueueBackup(() => exportZip('deepsleep-providers-' + formatDate(new Date()) + '.zip', {
+    sessions: (async function* () {})(),
+    file: async () => undefined,
+    providerSnapshot: exportProviderSnapshot(),
+  }))
+
+export const importProviderBackup = (source: ZipSource): Promise<void> =>
+  enqueueBackup(async () => {
+    const { readProviderSnapshot } = await import('./history/archive.js')
+    const snapshot = await readProviderSnapshot(await ZipArchive.open(source))
+    if (!restoreProviderSnapshot(snapshot)) {
+      throw new BackupError('backupIncomplete')
+    }
+  })
+
 /**
  * 导出为官方格式（v3）的 ZIP。
  *
@@ -54,29 +86,23 @@ export const exportHistory = (): Promise<ExportOutcome> =>
     }
     const source = {
       sessions: readSessions(),
+      providerSnapshot: exportProviderSnapshot(),
       file: (id: string) => db.loadFile(id),
     }
     const name = backupFileName(new Date())
-    const { canSaveToDisk, saveArchive } = await import('./history/archiveSink.js')
-    if (canSaveToDisk()) {
-      const { exportArchiveTo } = await import('./history/exportArchive.js')
-      const path = await saveArchive(name, (sink) => exportArchiveTo(source, sink))
-      return { name, path }
-    }
-    const { exportArchive } = await import('./history/exportArchive.js')
-    return { name, blob: await exportArchive(source) }
+    logInfo('storage', '开始导出历史', { sessionCount: sessions.length })
+    const result = await exportZip(name, source)
+    logInfo('storage', '历史导出完成', { sessionCount: sessions.length, bytes: result.blob?.size })
+    return result
+  }).catch((error: unknown) => {
+    db.reportStorageError('export history')(error)
+    throw error
   })
 
-/**
- * 确认覆盖后调用：先打开归档校验格式与版本——这一步只读中央目录，不动本地数据；
- * 通过后清库、按会话逐个写入，每个会话解析完就落盘，中断时已写入的会话仍然可用。
- *
- * 与 v1.2.5 的关键差别：不再把整包读进内存、也不再走「暂存 + 一次性提交」，
- * 372 MB 的归档在手机上按会话推进才跑得动。
- */
+/** 确认覆盖后分批暂存，归档完整处理后再原子替换旧历史。 */
 export const importHistory = (
-  file: File,
-  options: ImportOptions,
+  file: ZipSource,
+  options: ImportOptions & { restoreProviders?: boolean },
   onProgress?: (progress: ImportProgress) => void
 ): Promise<ImportResult> =>
   enqueueBackup(async () => {
@@ -87,10 +113,27 @@ export const importHistory = (
     logInfo('import', `开始导入 ${(file.size / 1024 / 1024).toFixed(1)} MB，附件=${options.includeAttachments}`)
     try {
       const archive = await openHistoryArchive(file)
+      if (options.localSnapshot === true) {
+        // 私有快照必须完整：校验不过时连替换流程都不进入，旧库保持原样。
+        await archive.validateLocalSnapshot()
+      }
       logInfo('import', `归档已打开：会话=${archive.refs.length}，附件=${archive.summary.attachments}`)
-      const result = await replaceHistoryProgressively(() =>
-        importArchive(archive, options, onProgress)
-      )
+      const result = await replaceHistoryProgressively(async () => {
+        const imported = await importArchive(archive, options, onProgress)
+        if (imported.imported === 0) {
+          throw new BackupError('backupIncomplete')
+        }
+        return imported
+      })
+      if (options.restoreProviders) {
+        try {
+          restoreProviderSnapshot(await archive.providerSnapshot(), {
+            preserveExplicitDefaults: true,
+          })
+        } catch (error) {
+          logError('import', '供应商配置恢复失败', errorSummary(error))
+        }
+      }
       logInfo(
         'import',
         `导入完成：会话=${result.imported} 跳过=${result.skipped} 附件=${result.files}`
@@ -105,5 +148,87 @@ export const importHistory = (
 /** 确认删除后调用：以空历史原子替换全部本地会话与附件，保留 API Key 和其他设置。 */
 export const clearHistory = (): Promise<void> =>
   enqueueBackup(async () => {
-    await replaceHistory(async () => {})
+    const previous = useChatStore.getState().sessions.length
+    logInfo('storage', '开始清空历史', { sessionCount: previous, source: 'settings' })
+    try {
+      await replaceHistory(async () => {})
+      logInfo('storage', '清空历史完成', { previous, sessionCount: 0 })
+    } catch (error) {
+      db.reportStorageError('clear history')(error)
+      throw error
+    }
   })
+
+let automaticBackup: AbortController | undefined
+let nextBackupCheck = 0
+const DAY_MS = 86_400_000
+
+/** Only committed history enters the private snapshot. */
+export const scheduleAutoBackup = () => {
+  if (!hasPrivateBackups() || !useSettings.getState().autoBackupEnabled ||
+      automaticBackup || Date.now() < nextBackupCheck) {
+    return
+  }
+  const controller = new AbortController()
+  const { signal } = controller
+  automaticBackup = controller
+  void enqueueBackup(async () => {
+    if (signal.aborted) {
+      return
+    }
+    const last = latestPrivateBackup()
+    if (last && Date.now() - last.timestamp < DAY_MS) {
+      nextBackupCheck = last.timestamp + DAY_MS
+      return
+    }
+    const state = useChatStore.getState()
+    if (state.storageWarning || Object.keys(state.streaming).length > 0) {
+      return
+    }
+    nextBackupCheck = Date.now() + 60_000
+    const summaries = await db.loadSessionSummaries()
+    if (signal.aborted || !summaries.length) {
+      return
+    }
+    async function* sessions() {
+      for (const info of summaries) {
+        const session = await db.loadSession(info.id)
+        if (!session) {
+          throw new Error('PRIVATE_BACKUP_SESSION_CHANGED')
+        }
+        yield session
+      }
+    }
+    const { exportArchiveTo } = await import('./history/exportArchive.js')
+    await savePrivateBackup((sink) => exportArchiveTo({ sessions: sessions(), file: db.loadFile, localSnapshot: true, providerSnapshot: exportProviderSnapshot() }, sink), signal)
+    nextBackupCheck = Date.now() + DAY_MS
+    logInfo('storage', '自动备份已提交', { count: summaries.length })
+  }).catch((error: unknown) => {
+    if (!signal.aborted) {
+      db.reportStorageError('automatic backup')(error)
+    }
+  }).finally(() => {
+    automaticBackup = undefined
+    if (signal.aborted) {
+      scheduleAutoBackup()
+    }
+  })
+}
+
+export const setAutomaticBackups = (enabled: boolean) => {
+  setAutoBackupEnabled(enabled)
+  if (enabled) {
+    nextBackupCheck = 0
+    scheduleAutoBackup()
+  } else {
+    automaticBackup?.abort()
+  }
+}
+
+export const restorePrivateBackup = async (name?: string): Promise<ImportResult> => {
+  const source = openPrivateBackup(name)
+  if (!source) {
+    throw new Error('PRIVATE_BACKUP_MISSING')
+  }
+  return importHistory(source, { includeAttachments: true, localSnapshot: true, restoreProviders: true })
+}

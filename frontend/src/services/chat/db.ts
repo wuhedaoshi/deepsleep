@@ -1,8 +1,10 @@
+import { createId } from '../../utils/id.js'
+import { errorSummary, logError, logInfo } from '../log.js'
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
-import { toSessionSummary, type Session, type SessionSummary } from './types.js'
+import { toSessionSummary, type Message, type Session, type SessionSummary } from './types.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
-const DB_VERSION = 11
+export const DB_VERSION = 12
 
 /** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。 */
 export type StoredFile = {
@@ -11,11 +13,20 @@ export type StoredFile = {
 }
 
 /** 文件引用留在摘要中，删除会话时通过索引判断原件是否仍被引用。 */
+type SessionRecord = Omit<Session, 'messages'> & { messages?: Message[]; revision?: string }
+const sessionMetadata = (session: Session): SessionRecord => {
+  const record: SessionRecord = { ...session }
+  delete record.messages
+  return record
+}
+type MessageRecord = { sessionId: string; position: number; message: Message }
+
 type StoredSessionSummary = SessionSummary & { fileIds: string[] }
 
 interface ChatDB extends DBSchema {
   /** 当前使用的会话，界面读写都在这里 */
-  sessions: { key: string; value: Session }
+  sessions: { key: string; value: SessionRecord }
+  messages: { key: [string, number]; value: MessageRecord }
   sessionSummaries: {
     key: string
     value: StoredSessionSummary
@@ -25,13 +36,19 @@ interface ChatDB extends DBSchema {
   files: { key: string; value: StoredFile }
   /**
    * 「全部删除」与整包原子替换走的暂存：写入这两个存储后在一个事务里替换正式数据。
-   * 历史导入不再使用暂存——370 MB 的包要在手机上跑得动，只能按会话边解析边落盘（见下）。
+   * 大型归档按会话和文件批次写暂存，最后才切换正式库。
    */
   sessionsStaging: { key: string; value: Session }
   filesStaging: { key: string; value: StoredFile }
 }
 
 let dbPromise: Promise<IDBPDatabase<ChatDB>> | null = null
+
+/** 连接异常终止时通知可重建的缓存（例如搜索索引）；没有注册就只记日志。 */
+let connectionTerminatedHandler: (() => void) | null = null
+export const setConnectionTerminatedHandler = (handler: (() => void) | null): void => {
+  connectionTerminatedHandler = handler
+}
 
 const storedSummary = (session: Session): StoredSessionSummary => ({
   ...toSessionSummary(session),
@@ -52,11 +69,71 @@ const abortTransaction = (tx: { abort(): void }) => {
   }
 }
 
-// 每个操作拿到连接后立即创建事务；IndexedDB 按创建顺序执行范围重叠的事务，读取总能看到之前发起的写入。
-const getDB = () =>
-  (dbPromise ??= openDB<ChatDB>('deepsleep', DB_VERSION, {
+const messageRange = (id: string) => IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER])
+
+// Only reuse cached message references if the transaction sees the same committed revision.
+const writtenMessages = new Map<string, { revision: string; messages: Message[] }>()
+
+/** 释放某会话的消息复用缓存；缓存淘汰或会话移除后调用。 */
+export const releaseMessageCache = (id: string): void => {
+  writtenMessages.delete(id)
+}
+
+const writeMessages = async (
+  target: { delete(key: IDBKeyRange): Promise<void>; put(record: MessageRecord): Promise<unknown> },
+  session: Session,
+  previous?: Message[]
+) => {
+  // 同一事务里先同步发起全部请求再统一等待，避免长会话逐条 await 产生大量事件循环往返。
+  const writes: Promise<unknown>[] = []
+  let syncFailure: unknown
+  let failed = false
+  // 请求创建本身也可能同步抛错（例如事务已中止）：此时仍要等已创建的请求收尾，
+  // 否则它们随后的拒绝会变成未处理的 AbortError。
+  const queue = (request: () => Promise<unknown>) => {
+    if (failed) {
+      return
+    }
+    try {
+      writes.push(request())
+    } catch (error) {
+      failed = true
+      syncFailure = error
+    }
+  }
+  if (!previous) {
+    queue(() => target.delete(messageRange(session.id)))
+  }
+  for (let position = 0; position < session.messages.length; position += 1) {
+    const message = session.messages[position]
+    if (previous?.[position] !== message) {
+      queue(() => target.put({ sessionId: session.id, position, message }))
+    }
+  }
+  if (previous && previous.length > session.messages.length) {
+    queue(() =>
+      target.delete(
+        IDBKeyRange.bound([session.id, session.messages.length], [session.id, previous.length])
+      )
+    )
+  }
+  const settled = await Promise.allSettled(writes)
+  if (failed) {
+    throw syncFailure
+  }
+  const rejected = settled.find((result) => result.status === 'rejected')
+  if (rejected?.status === 'rejected') {
+    throw rejected.reason
+  }
+}
+
+const openDatabase = (): Promise<IDBPDatabase<ChatDB>> => {
+  // 这个连接对应的打开 promise；terminated/blocking 只能清理属于它的 dbPromise。
+  let self: Promise<IDBPDatabase<ChatDB>> | null = null
+  const opening = openDB<ChatDB>('deepsleep', DB_VERSION, {
     upgrade(db, _oldVersion, _newVersion, tx) {
-      // 初始化当前格式需要的存储与索引，不迁移旧消息。
+      // The open request reports an aborted upgrade; consume the transaction rejection too.
+      void tx.done.catch(() => {})
       for (const name of ['sessions', 'files', 'sessionsStaging', 'filesStaging'] as const) {
         if (!db.objectStoreNames.contains(name)) {
           db.createObjectStore(name, { keyPath: 'id' })
@@ -68,29 +145,122 @@ const getDB = () =>
       if (!summaries.indexNames.contains('fileIds')) {
         summaries.createIndex('fileIds', 'fileIds', { multiEntry: true })
       }
+      // Upgrade the schema only. Existing rows keep their inline messages until the
+      // conversation is saved in a normal, atomic write.
+      if (!db.objectStoreNames.contains('messages')) {
+        db.createObjectStore('messages', { keyPath: ['sessionId', 'position'] })
+      }
+    },
+    blocking(_currentVersion, _blockedVersion, event) {
+      const connection = event.target
+      if (connection instanceof IDBDatabase) {
+        connection.close()
+        dbPromise = null
+      }
+    },
+    terminated() {
+      // 旧连接的 close 事件可能晚于新连接建立，不能把新的 dbPromise 清掉。
+      if (self === null || dbPromise !== self) {
+        return
+      }
+      dbPromise = null
+      writtenMessages.clear()
+      logError('storage', '数据库连接被异常终止，下次访问将重新打开', {
+        searchCacheHook: connectionTerminatedHandler !== null,
+      })
+      try {
+        connectionTerminatedHandler?.()
+      } catch (error) {
+        logError('storage', '连接终止后的缓存清理失败', { reason: errorSummary(error) })
+      }
     },
   }).catch((error: unknown) => {
-    // 打开失败后允许界面重试，避免一直复用已拒绝的 Promise。
-    dbPromise = null
+    if (self === null || dbPromise === self) {
+      dbPromise = null
+    }
     throw error
-  }))
+  })
+  self = opening
+  return opening
+}
 
-export const loadSessionSummaries = async (): Promise<SessionSummary[]> =>
-  (await (await getDB()).getAll('sessionSummaries')).map(toSessionSummary)
+const getDB = () => (dbPromise ??= openDatabase())
 
-export const loadSession = async (id: string): Promise<Session | undefined> =>
-  (await getDB()).get('sessions', id)
+export const countSavedSessions = async (): Promise<number> => (await getDB()).count('sessionSummaries')
+
+export const loadSessionSummaries = async (): Promise<SessionSummary[]> => {
+  const db = await getDB()
+  const available = await db.getAll('sessionSummaries')
+  if (available.length > 0) {
+    return available.map(toSessionSummary)
+  }
+  const tx = db.transaction(['sessionSummaries', 'sessions', 'messages'], 'readwrite')
+  const restored = await Promise.all([
+    (async () => {
+      const summaries = tx.objectStore('sessionSummaries')
+      try {
+        const existing = await summaries.getAll()
+        if (existing.length > 0) {
+          return existing
+        }
+        const rebuilt: StoredSessionSummary[] = []
+        for (let cursor = await tx.objectStore('sessions').openCursor(); cursor; cursor = await cursor.continue()) {
+          const value = cursor.value
+          const messages = value.messages ??
+            (await tx.objectStore('messages').getAll(messageRange(value.id))).map(({ message }) => message)
+          const summary = storedSummary({ ...value, messages })
+          await summaries.put(summary)
+          rebuilt.push(summary)
+        }
+        return rebuilt
+      } catch (error) {
+        abortTransaction(tx)
+        throw error
+      }
+    })(),
+    tx.done,
+  ])
+  logInfo('storage', restored[0].length > 0 ? '已从会话正文重建空摘要索引' : '摘要与会话正文均为空', {
+    sessionCount: restored[0].length,
+  })
+  return restored[0].map(toSessionSummary)
+}
+
+export const loadSession = async (id: string): Promise<Session | undefined> => {
+  const tx = (await getDB()).transaction(['sessions', 'messages'])
+  const result = (async () => {
+    const session = await tx.objectStore('sessions').get(id)
+    if (!session) {
+      return undefined
+    }
+    const meta = { ...session }
+    delete meta.revision
+    const messages = session.messages ??
+      (await tx.objectStore('messages').getAll(messageRange(id))).map(({ message }) => message)
+    return { ...meta, messages }
+  })()
+  const [session] = await Promise.all([result, tx.done])
+  return session
+}
 
 export const saveSession = async (session: Session, files: StoredFile[] = []): Promise<void> => {
   const summary = storedSummary(session)
-  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
+  const db = await getDB()
+  const revision = createId()
+  const tx = db.transaction(['sessions', 'sessionSummaries', 'files', 'messages'], 'readwrite')
   await Promise.all([
     (async () => {
       try {
+        const sessions = tx.objectStore('sessions')
+        const cached = writtenMessages.get(session.id)
+        const previous = cached && cached.revision === (await sessions.get(session.id))?.revision
+          ? cached.messages
+          : undefined
         for (const file of files) {
           await tx.objectStore('files').put(file)
         }
-        await tx.objectStore('sessions').put(session)
+        await writeMessages(tx.objectStore('messages'), session, previous)
+        await sessions.put({ ...sessionMetadata(session), revision })
         await tx.objectStore('sessionSummaries').put(summary)
       } catch (error) {
         abortTransaction(tx)
@@ -99,6 +269,13 @@ export const saveSession = async (session: Session, files: StoredFile[] = []): P
     })(),
     tx.done,
   ])
+  writtenMessages.set(session.id, { revision, messages: session.messages })
+  if (writtenMessages.size > 16) {
+    const oldest = writtenMessages.keys().next().value
+    if (oldest !== undefined) {
+      writtenMessages.delete(oldest)
+    }
+  }
 }
 
 /** 未打开的会话也可重命名，只读取该会话，原子更新详情和列表。 */
@@ -112,7 +289,10 @@ export const renameSession = async (id: string, title: string): Promise<void> =>
         if (session) {
           session.title = title
           await sessions.put(session)
-          await tx.objectStore('sessionSummaries').put(storedSummary(session))
+          const summary = await tx.objectStore('sessionSummaries').get(id)
+          if (summary) {
+            await tx.objectStore('sessionSummaries').put({ ...summary, title })
+          }
         }
       } catch (error) {
         abortTransaction(tx)
@@ -123,15 +303,45 @@ export const renameSession = async (id: string, title: string): Promise<void> =>
   ])
 }
 
+/**
+ * 置顶只更新仍存在的会话与摘要，避免旧快照把已删除的会话写回来。
+ * 会话不存在时不做任何写入并返回 false。
+ */
+export const setSessionPinned = async (id: string, pinned: boolean): Promise<boolean> => {
+  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries'], 'readwrite')
+  const update = (async () => {
+    try {
+      const sessions = tx.objectStore('sessions')
+      const session = await sessions.get(id)
+      if (!session) {
+        return false
+      }
+      await sessions.put({ ...session, pinned })
+      const summaries = tx.objectStore('sessionSummaries')
+      const summary = await summaries.get(id)
+      if (summary) {
+        await summaries.put({ ...summary, pinned })
+      }
+      return true
+    } catch (error) {
+      abortTransaction(tx)
+      throw error
+    }
+  })()
+  const [updated] = await Promise.all([update, tx.done])
+  return updated
+}
+
 /** 删除会话，仅清理已无会话引用的本地原件；远端文件不删。 */
 export const deleteSession = async (sessionId: string): Promise<void> => {
-  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
+  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files', 'messages'], 'readwrite')
   await Promise.all([
     (async () => {
       try {
         const summaries = tx.objectStore('sessionSummaries')
         const summary = await summaries.get(sessionId)
         await tx.objectStore('sessions').delete(sessionId)
+        await tx.objectStore('messages').delete(messageRange(sessionId))
         await summaries.delete(sessionId)
         for (const id of summary?.fileIds ?? []) {
           if ((await summaries.index('fileIds').count(id)) === 0) {
@@ -145,6 +355,7 @@ export const deleteSession = async (sessionId: string): Promise<void> => {
     })(),
     tx.done,
   ])
+  writtenMessages.delete(sessionId)
 }
 
 const putFiles = async (store: 'files' | 'filesStaging', files: StoredFile[]) => {
@@ -179,9 +390,10 @@ export const saveStagingFiles = (files: StoredFile[]): Promise<void> =>
  * 逐条游标复制，同一时间只读取一条记录；事务失败时整体回滚，正式数据不变。
  */
 export const commitStaging = async (): Promise<SessionSummary[]> => {
+  logInfo('storage', '开始提交历史暂存')
   const summaries: SessionSummary[] = []
   const tx = (await getDB()).transaction(
-    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging'],
+    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging', 'messages'],
     'readwrite'
   )
   const move = async (from: 'sessionsStaging' | 'filesStaging', to: 'sessions' | 'files') => {
@@ -190,17 +402,22 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
       await target.clear()
       if (to === 'sessions') {
         await tx.objectStore('sessionSummaries').clear()
+        await tx.objectStore('messages').clear()
       }
       for (
         let cursor = await tx.objectStore(from).openCursor();
         cursor;
         cursor = await cursor.continue()
       ) {
-        await target.put(cursor.value)
         if (to === 'sessions') {
-          const summary = storedSummary(cursor.value as Session)
+          const session = cursor.value as Session
+          await tx.objectStore('sessions').put(sessionMetadata(session))
+          await writeMessages(tx.objectStore('messages'), session)
+          const summary = storedSummary(session)
           await tx.objectStore('sessionSummaries').put(summary)
           summaries.push(toSessionSummary(summary))
+        } else {
+          await tx.objectStore('files').put(cursor.value as StoredFile)
         }
       }
       await tx.objectStore(from).clear()
@@ -212,65 +429,25 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
   }
   await Promise.all([move('sessionsStaging', 'sessions'), move('filesStaging', 'files'), tx.done])
   // 直接返回本次提交的列表，调用方无需在替换成功后再发起可能失败的读取。
+  writtenMessages.clear()
+  logInfo('storage', '历史暂存已提交', { sessions: summaries.length })
   return summaries
 }
 
 /** 一次事务里写的原件个数：几十 MB 的图片塞进同一个事务会拖长整个事务，也更容易失败。 */
 const FILE_BATCH = 8
 
-/**
- * 渐进替换的开始：清空正式数据与上次遗留的暂存，之后由 `putHistorySession` 逐个写入。
- * 与「暂存 + 一次性提交」的区别是已经写进去的部分不回滚——大包导入中断时，
- * 已完成的会话留在库里可用，不必从头再来。
- */
-export const beginHistoryReplace = async (): Promise<void> => {
-  const tx = (await getDB()).transaction(
-    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging'],
-    'readwrite'
-  )
-  await Promise.all([
-    (async () => {
-      try {
-        await tx.objectStore('sessions').clear()
-        await tx.objectStore('sessionSummaries').clear()
-        await tx.objectStore('files').clear()
-        await tx.objectStore('sessionsStaging').clear()
-        await tx.objectStore('filesStaging').clear()
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
-      }
-    })(),
-    tx.done,
-  ])
-}
-
-/** 写入一个会话与它的原件；原件分批提交，会话与其摘要同一个事务。 */
+/** 保持文件批次有界。中断只留下暂存记录，正式历史仍可读。 */
 export const putHistorySession = async (
   session: Session,
   files: readonly StoredFile[]
 ): Promise<void> => {
   for (let at = 0; at < files.length; at += FILE_BATCH) {
-    await putFiles('files', files.slice(at, at + FILE_BATCH))
+    await putFiles('filesStaging', files.slice(at, at + FILE_BATCH))
   }
-  const summary = storedSummary(session)
-  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries'], 'readwrite')
-  await Promise.all([
-    (async () => {
-      try {
-        await tx.objectStore('sessions').put(session)
-        await tx.objectStore('sessionSummaries').put(summary)
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
-      }
-    })(),
-    tx.done,
-  ])
+  await addStagingSession(session)
 }
 
-/** 本地存储失败不打断对话，只在控制台留痕 */
 export const reportStorageError = (action: string) => (error: unknown) => {
-  // eslint-disable-next-line no-console
-  console.error(`[storage] ${action} failed`, error)
+  logError('storage', '存储操作失败', { action, reason: errorSummary(error) })
 }

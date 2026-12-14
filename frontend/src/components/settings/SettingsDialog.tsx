@@ -1,4 +1,8 @@
+import { hasPrivateBackups, listPrivateBackups, PRIVATE_BACKUPS_CHANGED } from '../../services/chat/privateBackup.js'
+import { restorePrivateBackup, setAutomaticBackups } from '../../services/chat/backup.js'
+import { connectionFor } from '../../services/api/connections.js'
 import clsx from 'clsx'
+import { presetProviderNames, ProviderSettings } from './ProviderSettings.js'
 import { createId } from '../../utils/id.js'
 import type { ThinkingEffort } from '../../services/api/types.js'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
@@ -21,13 +25,14 @@ import {
 } from '../../services/chat/backup.js'
 import { useIsMobile } from '../../app/viewport.js'
 import { useChatStore } from '../../services/chat/store.js'
-import { fetchBalance, formatBalance } from '../../services/api/balance.js'
+import { fetchBalance, formatBalance, type Balance } from '../../services/api/balance.js'
 import { regionCodes, getRegionName, provinces } from '../../services/location.js'
 import {
   isChineseBrowser,
   setLocale,
   setLocation,
   setThemePreference,
+  setAutoCompactionEnabled,
   setEnterKey,
   parseContextWindowInput,
   setContextWindowOverride,
@@ -90,6 +95,8 @@ const SettingsContent = () => {
         closable
         className={styles.dialog}
         mainClassName={styles.dialogMain}
+        ignoreButtonLongPress
+        footer={<div className={styles.version}>{appVersionLine()}</div>}
         onClose={() => {
           if (!historyDelete.busy) {
             closeSettings()
@@ -131,6 +138,7 @@ const SettingsContent = () => {
                 <ImportProgressBar progress={historyImport.progress} />
               ) : null}
               <ExportHistory disabled={historyBusy} />
+              <PrivateBackupSetting disabled={historyBusy} />
               <SettingCell
                 label={t('deleteAllSessions')}
                 status={null}
@@ -164,8 +172,6 @@ const SettingsContent = () => {
             </>
           )}
         </div>
-        {/* 版本行：安装后能直接确认是不是新包——之前没有这行，只能去系统设置里翻，很容易看成「版本没变」 */}
-        <div className={styles.version}>{appVersionLine()}</div>
       </Modal>
       {historyImport.file ? <ImportConfirm historyImport={historyImport} /> : null}
       {logOpen ? <LogPanel onClose={() => setLogOpen(false)} /> : null}
@@ -250,10 +256,12 @@ const useHistoryDelete = () => {
 const ExperimentalSettings = () => {
   const t = useTranslate()
   const apiMode = useSettings((state) => state.apiMode)
+  const customChat = useSettings((state) => apiMode === 'standard' && Boolean(state.connections.chat))
   const model = useSettings((state) => state.model)
   const thinking = useSettings((state) => state.thinking)
   const effort = useSettings((state) => state.thinkingEffort)
   const safety = useSettings((state) => state.safetyLevel)
+  const autoCompaction = useSettings((state) => state.autoCompactionEnabled)
   return (
     <>
       <SettingCell
@@ -272,7 +280,8 @@ const ExperimentalSettings = () => {
           />
         }
       />
-      <SettingCell
+      {apiMode === 'standard' && <ProviderSettings />}
+      {!customChat && <SettingCell
         label={t('settingsModel')}
         description={t('settingsModelHint')}
         status={null}
@@ -288,7 +297,8 @@ const ExperimentalSettings = () => {
           />
         }
       />
-      <SettingCell
+      }
+      {!customChat && <SettingCell
         label={t('settingsThinkingEffort')}
         status={null}
         action={
@@ -310,7 +320,23 @@ const ExperimentalSettings = () => {
           />
         }
       />
+      }
       <ContextWindowSetting />
+      <SettingCell
+        label={t('settingsAutoCompaction')}
+        description={t('settingsAutoCompactionHint')}
+        status={null}
+        action={
+          <button
+            type="button"
+            role="switch"
+            aria-label={t('settingsAutoCompaction')}
+            aria-checked={autoCompaction}
+            className={styles.switch}
+            onClick={() => setAutoCompactionEnabled(!autoCompaction)}
+          />
+        }
+      />
       <SettingCell
         label={t('settingsSafetyLevel')}
         status={null}
@@ -346,14 +372,15 @@ const ContextWindowSetting = () => {
   })
   const [value, setValue] = useState(override === null ? '' : String(override))
   const minimum = COMPACTION_POLICY.outputReserve + COMPACTION_POLICY.headroom
-  const window = resolveWindow(model, null)
+  const external = useSettings((state) => connectionFor(state, 'chat'))
+  const window = resolveWindow(model, null, external)
   const parsed = parseContextWindowInput(value)
   const invalid =
     choice === 'custom' && value.trim() !== '' && (parsed === null || parsed <= minimum)
   return (
     <SettingCell
       label={t('settingsContextWindow')}
-      description={t('settingsContextWindowHint', { window, minimum })}
+      description={t(external ? 'providerWindowHint' : 'settingsContextWindowHint', { window, minimum })}
       status={invalid ? { key: 'settingsContextWindowInvalid', params: { minimum } } : null}
       className={styles.contextWindowCell}
       action={
@@ -661,6 +688,15 @@ const ImportConfirm = ({
         <span>{t('historyImportAttachments')}</span>
       </label>
       <div className={styles.importConfirmHint}>{t('historyImportAttachmentsHint')}</div>
+      <label className={styles.importConfirmToggle}>
+        <input
+          type="checkbox"
+          checked={historyImport.restoreProviders}
+          onChange={historyImport.toggleRestoreProviders}
+        />
+        <span>{t('historyImportRestoreProviders')}</span>
+      </label>
+      <div className={styles.importConfirmHint}>{t('historyImportRestoreProvidersHint')}</div>
     </Modal>
   )
 }
@@ -756,6 +792,101 @@ const errorStatus = (key: TranslationKey, error: unknown): Status => ({
   error: true,
 })
 
+const PrivateBackupSetting = ({ disabled }: { disabled: boolean }) => {
+  const t = useTranslate()
+  const enabled = useSettings((state) => state.autoBackupEnabled)
+  const [restoring, setRestoring] = useState(false)
+  const [backups, setBackups] = useState(listPrivateBackups)
+  const [selection, setSelection] = useState('')
+  const [confirmation, setConfirmation] = useState<(typeof backups)[number]>()
+  useEffect(() => {
+    const update = () => setBackups(listPrivateBackups())
+    window.addEventListener(PRIVATE_BACKUPS_CHANGED, update)
+    return () => window.removeEventListener(PRIVATE_BACKUPS_CHANGED, update)
+  }, [])
+  if (!hasPrivateBackups()) {
+    return null
+  }
+  const selected = backups.find(({ name }) => name === selection) ?? backups[0]
+  return (
+    <>
+      <SettingCell
+        label={t('privateBackupLabel')}
+        description={t('privateBackupToggleDescription')}
+        status={null}
+        action={
+          <button
+            type="button"
+            role="switch"
+            aria-label={t('privateBackupLabel')}
+            aria-checked={enabled}
+            className={styles.switch}
+            onClick={() => setAutomaticBackups(!enabled)}
+          />
+        }
+      />
+      <SettingCell
+        label={t('privateBackupHistory')}
+        description={selected ? (
+          <Select
+            value={selected.name}
+            ariaLabel={t('privateBackupHistory')}
+            onChange={setSelection}
+            options={backups.map(({ name, timestamp }) => ({
+              value: name,
+              label: new Date(timestamp).toLocaleString(),
+            }))}
+          />
+        ) : t('privateBackupNone')}
+        status={null}
+        action={
+          <Button
+            variant="outlined"
+            size="m"
+            disabled={disabled || restoring || !selected}
+            onClick={() => setConfirmation(selected)}
+          >
+            {t('privateBackupRestore')}
+          </Button>
+        }
+      />
+      {confirmation && (
+        <Modal
+          title={t('privateBackupRestore')}
+          className={styles.importConfirm}
+          onClose={() => setConfirmation(undefined)}
+          footer={
+            <>
+              <Button variant="outlined" size="m" autoFocus onClick={() => setConfirmation(undefined)}>
+                {t('cancel')}
+              </Button>
+              <Button
+                variant="dangerOutlined"
+                size="m"
+                onClick={() => {
+                  setConfirmation(undefined)
+                  setRestoring(true)
+                  void restorePrivateBackup(confirmation.name).then(
+                    () => showToast({ key: 'privateBackupRestored' }),
+                    () => showToast({ key: 'privateBackupFailed' })
+                  ).finally(() => setRestoring(false))
+                }}
+              >
+                {t('privateBackupRestore')}
+              </Button>
+            </>
+          }
+        >
+          <div className={styles.importConfirmText}>
+            {t('privateBackupConfirm', { date: new Date(confirmation.timestamp).toLocaleString() })}
+          </div>
+          <div className={styles.importConfirmHint}>{t('privateBackupConfirmProviders')}</div>
+        </Modal>
+      )}
+    </>
+  )
+}
+
 const SettingCell = ({
   label,
   description,
@@ -764,7 +895,7 @@ const SettingCell = ({
   className,
 }: {
   label: string
-  description?: string
+  description?: ReactNode
   status: Status
   action: ReactNode
   className?: string
@@ -791,6 +922,8 @@ const SettingCell = ({
 const useHistoryImport = () => {
   const [file, setFile] = useState<File | null>(null)
   const [includeAttachments, setIncludeAttachments] = useState(false)
+  /** 恢复服务商分配会改变后续请求的接收方，必须由用户显式勾选。 */
+  const [restoreProviders, setRestoreProviders] = useState(false)
   const [busy, setBusy] = useState(false)
   const [progress, setProgress] = useState<ImportProgress | null>(null)
   const [status, setStatus] = useState<Status>(null)
@@ -800,6 +933,7 @@ const useHistoryImport = () => {
   const select = (next: File) => {
     setStatus(null)
     setIncludeAttachments(next.size <= ATTACHMENT_SIZE_LIMIT_MB * 1024 * 1024)
+    setRestoreProviders(false)
     setFile(next)
   }
 
@@ -812,7 +946,7 @@ const useHistoryImport = () => {
     setBusy(true)
     setStatus(null)
     try {
-      const result = await importHistory(file, { includeAttachments }, setProgress)
+      const result = await importHistory(file, { includeAttachments, restoreProviders }, setProgress)
       setStatus(
         result.skipped > 0
           ? {
@@ -840,6 +974,8 @@ const useHistoryImport = () => {
     status,
     includeAttachments,
     toggleAttachments: () => setIncludeAttachments((value) => !value),
+    restoreProviders,
+    toggleRestoreProviders: () => setRestoreProviders((value) => !value),
     select,
     cancel: () => setFile(null),
     confirm,
@@ -873,53 +1009,73 @@ const ImportProgressBar = ({ progress }: { progress: ImportProgress }) => {
 const BalanceSetting = () => {
   const t = useTranslate()
   const apiKey = useSettings((state) => state.apiKey)
+  const providerName = useSettings((state) => {
+    const connection = connectionFor(state, 'chat')
+    if (!connection) {
+      return null
+    }
+    return state.customProviders.find((provider) => provider.id === connection.profileId)?.name ??
+      presetProviderNames[connection.provider as keyof typeof presetProviderNames] ??
+      t('providerCustom')
+  })
   const [state, setState] = useState<
-    | { kind: 'idle' }
-    | { kind: 'loading' }
-    | { kind: 'ok'; text: string; detail: string }
-    | { kind: 'error'; text: string }
+    | { kind: 'idle' | 'loading' | 'error' }
+    | { kind: 'ok'; balance: Balance }
   >({ kind: 'idle' })
+  const activeRequest = useRef<AbortController | null>(null)
 
   const load = useCallback(async () => {
+    activeRequest.current?.abort()
     if (!apiKey) {
-      setState({ kind: 'error', text: t('balanceMissingKey') })
+      setState({ kind: 'idle' })
       return
     }
+    const controller = new AbortController()
+    activeRequest.current = controller
     setState({ kind: 'loading' })
     try {
-      const balance = await fetchBalance()
-      setState({
-        kind: 'ok',
-        text: formatBalance(balance),
-        detail: `${t('balanceGranted')} ${balance.granted.toFixed(2)} · ${t('balanceToppedUp')} ${balance.toppedUp.toFixed(2)}`,
-      })
+      const balance = await fetchBalance(apiKey, controller.signal)
+      if (!controller.signal.aborted) {
+        setState({ kind: 'ok', balance })
+      }
     } catch {
-      setState({ kind: 'error', text: t('balanceFailed') })
+      if (!controller.signal.aborted) {
+        setState({ kind: 'error' })
+      }
     }
-  }, [apiKey, t])
+  }, [apiKey])
 
   useEffect(() => {
     void load()
+    return () => activeRequest.current?.abort()
   }, [load])
 
   return (
     <SettingCell
       label={t('balance')}
       description={
-        state.kind === 'ok'
-          ? `${state.text} · ${state.detail}`
-          : state.kind === 'error'
-            ? state.text
-            : t('balanceDescription')
+        <div className={styles.balanceDetails}>
+          <div>{t('balanceDescription')}</div>
+          <div role="status">
+            {!apiKey
+              ? t('balanceMissingKey')
+              : state.kind === 'ok'
+                ? <>
+                    <strong>{formatBalance(state.balance)}</strong>
+                    {' · '}{t('balanceGranted')} {state.balance.granted.toFixed(2)}
+                    {' · '}{t('balanceToppedUp')} {state.balance.toppedUp.toFixed(2)}
+                  </>
+                : state.kind === 'error'
+                  ? t('balanceFailed')
+                  : t('balanceLoading')}
+          </div>
+          {providerName && <div>{t('balanceExternalProvider', { provider: providerName })}</div>}
+        </div>
       }
       status={null}
       action={
-        <Button
-          variant="outlined"
-          size="m"
-          className={styles.cellButton}
-          onClick={() => void load()}
-        >
+        <Button variant="outlined" size="m" className={styles.cellButton}
+          disabled={!apiKey || state.kind === 'loading'} onClick={() => void load()}>
           {t('balanceRefresh')}
         </Button>
       }

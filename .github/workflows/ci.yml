@@ -46,6 +46,18 @@ jobs:
         working-directory: frontend
         run: pnpm build
 
+      # 离线回归不访问真实 API、不需要浏览器；浏览器检查（compaction UI / 分页）在本机跑。
+      - name: 离线回归
+        working-directory: frontend
+        run: |
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-compaction.mjs
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/envelope-check.mjs
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/api-timeout.mjs
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-search-db.mjs
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-storage-reliability.mjs
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-native-backup-migration.mjs
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-local-snapshot-strict.mjs
+
       - name: 上传构建产物（给 android 作业用）
         uses: actions/upload-artifact@v4
         with:

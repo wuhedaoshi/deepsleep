@@ -301,6 +301,17 @@ const toAssistantParam = (
         : []
     )
   )
+  // 调用与结果必须成对回传：关闭联网或切到标准模式时两边一起去掉，避免只留下孤立结果。
+  const includedReadLinkCalls = new Set(
+    blocks.flatMap((block) =>
+      extended &&
+      block.type === 'server_tool_use' &&
+      block.kind === 'read_link' &&
+      !unsignedReadLinks.has(block.id)
+        ? [block.id]
+        : []
+    )
+  )
   /** 正在拼接的文本块；遇到任何非文本块（含不回传的思考块）就结束 */
   let text: TextBlockParam | null = null
   for (const block of blocks) {
@@ -334,8 +345,10 @@ const toAssistantParam = (
       const { type, id, name, input, kind } = block
       content.push({ type, id, name, input, kind })
     } else if (
+      extended &&
       block.type === 'web_fetch_tool_result' &&
       block.kind === 'read_link' &&
+      includedReadLinkCalls.has(block.tool_use_id) &&
       !unsignedReadLinks.has(block.tool_use_id)
     ) {
       content.push(block)

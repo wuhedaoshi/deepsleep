@@ -1,3 +1,4 @@
+import { connectionFor } from '../api/connections.js'
 import { create } from 'zustand'
 import type { TranslationMessage } from '../../i18n/index.js'
 import { ApiError } from '../api/client.js'
@@ -92,14 +93,17 @@ export const toggleReadAloud = (
   current = { controller, context }
   useReadAloud.setState({ messageId, status: 'loading' })
   // 音色在开始朗读时读取，设置中切换后下一次朗读生效
-  const { apiKey, ttsVoice } = useSettings.getState()
+  const settings = useSettings.getState()
+  const { apiKey, ttsVoice } = settings
 
   void (async () => {
     let nextTime = 0
-    let lastSource: AudioBufferSourceNode | null = null
+    let scheduled = false
+    let pendingSources = 0
+    let streamEnded = false
     let rest = new Uint8Array(0)
     try {
-      const stream = await synthesize(apiKey ?? '', text, ttsVoice, controller.signal)
+      const stream = await synthesize(apiKey ?? '', text, ttsVoice, controller.signal, connectionFor(settings, 'tts'))
       const reader = stream.getReader()
       controller.signal.addEventListener('abort', () => void reader.cancel().catch(() => {}))
       for (;;) {
@@ -120,18 +124,25 @@ export const toggleReadAloud = (
         const source = context.createBufferSource()
         source.buffer = buffer
         source.connect(context.destination)
+        pendingSources += 1
+        // 音频可能在流结束前就播完：先计数，等流真正结束后再判断是否全部播完。
+        source.onended = () => {
+          pendingSources -= 1
+          if (streamEnded && pendingSources === 0) {
+            finish(controller)
+          }
+        }
         // 网络慢于播放时从当前时间续上，不补播过去的时间
-        nextTime = Math.max(nextTime, context.currentTime + (lastSource ? 0 : START_DELAY))
+        nextTime = Math.max(nextTime, context.currentTime + (scheduled ? 0 : START_DELAY))
+        scheduled = true
         source.start(nextTime)
         nextTime += buffer.duration
-        lastSource = source
         if (useReadAloud.getState().status === 'loading') {
           useReadAloud.setState({ status: 'playing' })
         }
       }
-      if (lastSource) {
-        lastSource.onended = () => finish(controller)
-      } else {
+      streamEnded = true
+      if (pendingSources === 0) {
         finish(controller)
       }
     } catch (error) {

@@ -105,11 +105,19 @@ export const useEdgeSwipe = (enabled: boolean) => {
         return
       }
       const touch = event.touches[0]
-      if (!open) {
-        const target = event.target as HTMLElement | null
-        if (target?.closest?.('[data-no-swipe]') || inScrollableX(event.target)) {
+      const target = event.target
+      if (target instanceof Element) {
+        if (target.closest('[data-no-swipe]')) {
           return
         }
+        const dialog = target.closest('[role="dialog"]')
+        // 只有带 data-ds-drawer 的抽屉本身能用滑动手势；Modal、搜索浮层等弹窗继续排除。
+        if (dialog && !dialog.hasAttribute('data-ds-drawer')) {
+          return
+        }
+      }
+      if (!open && inScrollableX(target)) {
+        return
       }
       tracking = true
       dragging = false

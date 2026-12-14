@@ -4,6 +4,7 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -35,17 +36,24 @@ import android.content.Intent;
 import android.content.res.Configuration;
 import android.net.Uri;
 
+import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 /**
  * 用本地 HTTP 服务把 assets 里的前端喂给 WebView。
@@ -148,8 +156,11 @@ public class MainActivity extends Activity {
     private static final int REQ_RECORD_AUDIO = 2001;
     private ValueCallback<Uri[]> filePathCallback;
     private WebView web;
+    private boolean waitingForForegroundFocus;
+    private long foregroundFrameRequest;
     /** 强引用 JS 桥对象：只被行内表达式引用的话，GC 之后桥就失效了（见 addJavascriptInterface 处的注释）。 */
     private Object nativeBridge;
+    private PrivateBackups privateBackups;
     /** 白屏诊断与自动恢复 */
     private BlankScreenGuard blankGuard;
     /** 渲染进程重建次数：只在本进程内累计，页面正常加载后归零（不能持久化，否则装一次就永久用完） */
@@ -294,7 +305,8 @@ public class MainActivity extends Activity {
         appendLogLine(javaDate() + " INFO [native] onCreate");
         startServer();
         web = new WebView(this);
-        web.setBackgroundColor(Color.WHITE);
+        int nightMode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        applyWebBackground(nightMode == Configuration.UI_MODE_NIGHT_YES);
         // 不额外加硬件层：LAYER_TYPE_HARDWARE 只是多套一层离屏缓冲，不是「让它画出来」的开关，
         // 反而可能是白屏的诱因之一。BlankScreenGuard 目前只采样写日志，不做自动恢复。
         // 保持默认绘制路径；不根据历史结论强制软件层（会让正常机器的滚动变慢）
@@ -370,23 +382,9 @@ public class MainActivity extends Activity {
                 // 与 JS 的 [boot] 打点对照：能判断白屏是「页面没加载出来」还是「加载了但脚本挂了」
                 appendLogLine(javaDate()
                         + " INFO [native] onPageFinished " + url);
-                if (blankGuard != null) {
-                    blankGuard.probe("page-finished");
-                }
-                if (snapshot != null) {
-                // 页面正常加载过就说明渲染进程是健康的，计数归零
                 rendererRebuilds = 0;
+                if (snapshot != null) {
                     snapshot.notePageFinished(url);
-                    for (long delay : new long[]{500L, 2000L, 5000L}) {
-                        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
-                            @Override
-                            public void run() {
-                                if (snapshot != null) {
-                                    snapshot.capture("after-load");
-                                }
-                            }
-                        }, delay);
-                    }
                 }
             }
 
@@ -396,6 +394,9 @@ public class MainActivity extends Activity {
                 appendLogLine(javaDate()
                         + " ERROR [native] onReceivedError " + error.getErrorCode()
                         + " " + error.getDescription() + " " + request.getUrl());
+                if (request.isForMainFrame() && snapshot != null && hasWindowFocus()) {
+                    snapshot.capture("load-error");
+                }
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -551,7 +552,41 @@ public class MainActivity extends Activity {
         // 必须用字段强引用这个对象：`addJavascriptInterface` 传一个行内匿名对象时，
         // GC 之后 JS 侧的调用会报 “Java bridge method can't be invoked on a non-injected object”
         // ——导入 364 MB 归档之后内存压力一大就复现，导出正好撞上。
+        if (privateBackups == null) privateBackups = new PrivateBackups(getNoBackupFilesDir());
         nativeBridge = new Object() {
+            @JavascriptInterface public void setWebThemeDark(boolean dark) {
+                runOnUiThread(() -> applyWebBackground(dark));
+            }
+            @JavascriptInterface public String listPrivateBackups() { return privateBackups.list(); }
+            @JavascriptInterface public boolean beginPrivateBackup() { return privateBackups.begin(); }
+            @JavascriptInterface public boolean appendPrivateBackup(String value) { return privateBackups.append(value); }
+            @JavascriptInterface public boolean finishPrivateBackup() { return privateBackups.finish(); }
+            @JavascriptInterface public void abortPrivateBackup() { privateBackups.abort(); }
+            @JavascriptInterface public String readPrivateBackup(String name, long offset, int length) {
+                return privateBackups.read(name, offset, length);
+            }
+
+            @JavascriptInterface
+            public String readStorageWatermark() {
+                return getSharedPreferences("storage-health", MODE_PRIVATE).getString("watermark", "");
+            }
+
+            @JavascriptInterface
+            public void writeStorageWatermark(int count, int version, String action) {
+                if (count < 0 || version < 1 || action == null || !action.matches("save|delete|clear|import")) {
+                    return;
+                }
+                String value = "{\"count\":" + count + ",\"dbVersion\":" + version
+                        + ",\"port\":" + PORT + ",\"lastSavedAt\":" + System.currentTimeMillis()
+                        + ",\"action\":\"" + action + "\"}";
+                getSharedPreferences("storage-health", MODE_PRIVATE).edit().putString("watermark", value).apply();
+            }
+
+            @JavascriptInterface
+            public String getOpenCodeNonce() {
+                return OpenCodeTransport.NONCE;
+            }
+
             @JavascriptInterface
             public boolean hasNativePicker() {
                 return true;
@@ -746,10 +781,8 @@ public class MainActivity extends Activity {
             }
         });
         snapshot.attachListeners();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
-        }
+        // 不在启动时申请麦克风：只有页面真的发起 audio capture 请求时，
+        // onPermissionRequest 里再补 RECORD_AUDIO 的系统授权（见 REQ_RECORD_AUDIO 流程）。
         web.loadUrl("http://127.0.0.1:" + PORT + "/index.html");
         appendLogLine(javaDate() + " INFO [native] loadUrl " + PORT);
     }
@@ -884,23 +917,21 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
     }
 
-    /**
-     * 生命周期留痕 + 回前台时重新挂载 WebView。
-     * 注意：早期版本在回前台时做过「隐藏→显示」重挂，那是闪屏的直接来源且对白屏无效，已删除；
-     * 现在回前台只 invalidate。
-     */
+    private void applyWebBackground(boolean dark) {
+        int color = dark ? Color.rgb(21, 21, 23) : Color.WHITE;
+        getWindow().setBackgroundDrawable(new ColorDrawable(color));
+        if (web != null) {
+            web.setBackgroundColor(color);
+        }
+    }
+
     @Override
     protected void onPause() {
         appendLogLine(javaDate() + " INFO [native] onPause"
                 + " hasFocus=" + hasWindowFocus() + " webViewShown=" + (web != null && web.isShown()));
-        if (snapshot != null) {
-            snapshot.capture("pause");
-        }
-        // 这里**故意不**调用 web.onPause() / web.pauseTimers()：退后台时正在生成的回复要继续收流，
-        // 用户切出去再回来，回答不能断在半截。pauseTimers() 尤其不能用——它是进程级的，
-        // 会冻结所有 WebView 的定时器，正在跑的流式回复与它的超时计时会一起停住，
-        // 回来之后才补，看起来就是「流被打断」。代价是后台期间 JS 仍会跑，
-        // 只有确认「后台不需要继续收流」时才值得换回暂停。
+        waitingForForegroundFocus = false;
+        foregroundFrameRequest++;
+        // Leave WebView timers running so a reply can continue while the app is in the background.
         super.onPause();
     }
 
@@ -914,21 +945,52 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         appendLogLine(javaDate() + " INFO [native] onResume");
-        if (web == null) {
+        if (web != null) {
+            web.resumeTimers();
+            waitingForForegroundFocus = true;
+            requestForegroundFrame();
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            requestForegroundFrame();
+        }
+    }
+
+    private void requestForegroundFrame() {
+        final WebView current = web;
+        if (!waitingForForegroundFocus || current == null || !hasWindowFocus() || !current.isShown()) {
             return;
         }
-        // 从不调用 pauseTimers()（见 onPause 的取舍），这里留着是为了系统在长时间后台后
-        // 自行挂起定时器的情况：重复调用无副作用，回前台补一次更稳。
-        web.resumeTimers();
-        if (blankGuard != null) {
-            blankGuard.probe("resume");
-        if (snapshot != null) {
-            snapshot.capture("resume");
+        waitingForForegroundFocus = false;
+        current.postInvalidateOnAnimation();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || snapshot == null || !snapshot.pageCommitted()) {
+            return;
         }
-        }
-        web.invalidate();
-        // 不再做「隐藏→显示」的重挂：那是闪屏的直接来源，而且对白屏没起作用。
-        web.invalidate();
+        final long frameId = ++foregroundFrameRequest;
+        final long start = android.os.SystemClock.elapsedRealtime();
+        current.postVisualStateCallback(frameId, new WebView.VisualStateCallback() {
+            @Override
+            public void onComplete(long id) {
+                if (web == current && foregroundFrameRequest == id) {
+                    foregroundFrameRequest++;
+                    current.postInvalidateOnAnimation();
+                    logNative("foreground frame ready in " + (android.os.SystemClock.elapsedRealtime() - start) + "ms");
+                }
+            }
+        });
+        current.postDelayed(() -> {
+            if (web == current && foregroundFrameRequest == frameId && hasWindowFocus() && current.isShown()) {
+                current.postInvalidateOnAnimation();
+                logNative("foreground frame callback timed out");
+                if (blankGuard != null) {
+                    blankGuard.probe("resume-frame-timeout");
+                }
+            }
+        }, 1800L);
     }
 
     @Override
@@ -982,6 +1044,7 @@ public class MainActivity extends Activity {
             web.destroy();
             web = null;
         }
+        if (privateBackups != null) privateBackups.abort();
         super.onDestroy();
     }
 
@@ -1302,6 +1365,69 @@ public class MainActivity extends Activity {
     /** 本地 HTTP 服务是进程级的：Activity 重建（旋转/配置变化/recreate）不应再起一份 */
     private static volatile boolean serverStarted = false;
 
+    /** 请求头硬上限，与旧实现保持一致（8 KiB）。 */
+    private static final int MAX_REQUEST_HEAD_BYTES = 8192;
+    private static final int REQUEST_SO_TIMEOUT_MS = 20_000;
+    /** 有界线程池：最多 8 条工作线程、32 个排队任务，超了直接关连接，不无限堆线程。 */
+    private static final int HTTP_CORE_THREADS = 6;
+    private static final int HTTP_MAX_THREADS = 8;
+    private static final int HTTP_QUEUE_CAPACITY = 32;
+    /**
+     * 带内容哈希的 JS/CSS 产物（rspack：static/(js|css)/.../name.<8位hex>.(js|css)）。
+     * 只有这种文件名才能长缓存；index.html / manifest / 图标的名字不随内容变，必须 no-cache。
+     */
+    private static final Pattern HASHED_JS_CSS =
+            Pattern.compile("^static/(?:js|css)/(?:.+/)?[^/]+\\.[0-9a-fA-F]{8}\\.(?:js|css)$");
+    private static final Map<String, String> MIME_TYPES;
+    private static final byte[] CHUNK_END = "\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] LAST_CHUNK = "0\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+
+    static {
+        Map<String, String> types = new HashMap<>();
+        types.put("html", "text/html; charset=utf-8");
+        types.put("js", "application/javascript; charset=utf-8");
+        types.put("mjs", "application/javascript; charset=utf-8");
+        types.put("css", "text/css; charset=utf-8");
+        types.put("json", "application/json; charset=utf-8");
+        types.put("webmanifest", "application/manifest+json; charset=utf-8");
+        types.put("svg", "image/svg+xml");
+        types.put("png", "image/png");
+        types.put("jpg", "image/jpeg");
+        types.put("jpeg", "image/jpeg");
+        types.put("webp", "image/webp");
+        types.put("ico", "image/x-icon");
+        types.put("woff", "font/woff");
+        types.put("woff2", "font/woff2");
+        types.put("ttf", "font/ttf");
+        types.put("map", "application/json");
+        MIME_TYPES = Collections.unmodifiableMap(types);
+    }
+
+    /** 守护线程 + 有界队列；线程池是进程级的，随进程退出，不用等 Activity 生命周期。 */
+    private static final ThreadPoolExecutor HTTP_POOL = new ThreadPoolExecutor(
+            HTTP_CORE_THREADS, HTTP_MAX_THREADS, 30L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<Runnable>(HTTP_QUEUE_CAPACITY),
+            new java.util.concurrent.ThreadFactory() {
+                private final AtomicInteger nextId = new AtomicInteger(1);
+
+                @Override
+                public Thread newThread(Runnable job) {
+                    Thread thread = new Thread(job, "deepsleep-http-" + nextId.getAndIncrement());
+                    thread.setDaemon(true);
+                    return thread;
+                }
+            });
+
+    private static void closeQuietly(Socket socket) {
+        if (socket == null) {
+            return;
+        }
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+        }
+    }
+
     private void startServer() {
         synchronized (MainActivity.class) {
             if (serverStarted) {
@@ -1316,12 +1442,23 @@ public class MainActivity extends Activity {
                 try (ServerSocket server = new ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"))) {
                     while (!Thread.currentThread().isInterrupted()) {
                         final Socket socket = server.accept();
-                        new Thread(new Runnable() {
-                            @Override
-                            public void run() {
-                                handle(socket);
-                            }
-                        }).start();
+                        try {
+                            HTTP_POOL.execute(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        handle(socket);
+                                    } catch (RuntimeException unexpected) {
+                                        // 畸形请求不能把工作线程的未捕获异常抛成进程崩溃。
+                                        Log.w(TAG, "http handler failed: " + unexpected);
+                                        closeQuietly(socket);
+                                    }
+                                }
+                            });
+                        } catch (RejectedExecutionException overloaded) {
+                            // 队列也满了：关掉这条连接，让 WebView 自己重试或报加载失败。
+                            closeQuietly(socket);
+                        }
                     }
                 } catch (IOException error) {
                     // 端口被占（上一次进程没退干净）时不再静默：留一行给诊断，
@@ -1338,76 +1475,125 @@ public class MainActivity extends Activity {
     }
 
     private static String mime(String path) {
-        Map<String, String> m = new HashMap<>();
-        m.put("html", "text/html; charset=utf-8");
-        m.put("js", "application/javascript; charset=utf-8");
-        m.put("mjs", "application/javascript; charset=utf-8");
-        m.put("css", "text/css; charset=utf-8");
-        m.put("json", "application/json; charset=utf-8");
-        m.put("webmanifest", "application/manifest+json; charset=utf-8");
-        m.put("svg", "image/svg+xml");
-        m.put("png", "image/png");
-        m.put("jpg", "image/jpeg");
-        m.put("jpeg", "image/jpeg");
-        m.put("webp", "image/webp");
-        m.put("ico", "image/x-icon");
-        m.put("woff", "font/woff");
-        m.put("woff2", "font/woff2");
-        m.put("ttf", "font/ttf");
-        m.put("map", "application/json");
         int dot = path.lastIndexOf('.');
-        String ext = dot < 0 ? "" : path.substring(dot + 1).toLowerCase();
-        return m.getOrDefault(ext, "application/octet-stream");
+        String ext = dot < 0 ? "" : path.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+        String type = MIME_TYPES.get(ext);
+        return type != null ? type : "application/octet-stream";
+    }
+
+    private static String cacheControl(String path) {
+        return HASHED_JS_CSS.matcher(path).matches()
+                ? "public, max-age=31536000, immutable"
+                : "no-cache";
+    }
+
+    private static void respondError(OutputStream out, String status, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        String header = "HTTP/1.1 " + status + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
+                + bytes.length + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        out.write(header.getBytes(StandardCharsets.US_ASCII));
+        out.write(bytes);
+        out.flush();
+    }
+
+    /**
+     * 只允许 assets/web 下的相对路径。
+     * 调用方已经做过一次 URL 解码：解码后仍含 ".."、反斜杠、NUL 或以 "/" 开头的一律拒绝。
+     * 双重编码的 %252e%252e 只解开一层，剩下的字面量只会在 assets 里查不到（404），不会穿越。
+     */
+    private static boolean isSafeAssetPath(String path) {
+        if (path == null || path.isEmpty() || path.charAt(0) == '/') {
+            return false;
+        }
+        return path.indexOf("..") < 0
+                && path.indexOf('\\') < 0
+                && path.indexOf('\0') < 0;
     }
 
     private void handle(Socket socket) {
         try (Socket s = socket) {
-            InputStream in = s.getInputStream();
-            StringBuilder head = new StringBuilder();
-            int c;
-            while ((c = in.read()) != -1) {
-                head.append((char) c);
-                int n = head.length();
-                if (n >= 4 && head.charAt(n - 4) == '\r' && head.charAt(n - 3) == '\n'
-                        && head.charAt(n - 2) == '\r' && head.charAt(n - 1) == '\n') break;
-                if (n > 8192) break;
-            }
-            String first = head.toString().split("\r\n", 2)[0];
-            String[] parts = first.split(" ");
-            String path = parts.length > 1 ? parts[1] : "/";
-            int q = path.indexOf('?');
-            if (q >= 0) path = path.substring(0, q);
-            if (path.equals("/") || path.isEmpty()) path = "/index.html";
-            if (path.startsWith("/")) path = path.substring(1);
-
+            s.setSoTimeout(REQUEST_SO_TIMEOUT_MS);
+            // 缓冲流一次预读，逐个字节取头部不再是一次系统调用；
+            // 预读多出来的请求体会留在同一个流里，OpenCodeTransport 从它继续读，不会丢字节。
+            BufferedInputStream in = new BufferedInputStream(s.getInputStream(), MAX_REQUEST_HEAD_BYTES);
             OutputStream out = s.getOutputStream();
+            byte[] headBytes = new byte[MAX_REQUEST_HEAD_BYTES];
+            int headLength = 0;
+            boolean headComplete = false;
+            while (headLength < MAX_REQUEST_HEAD_BYTES) {
+                int next = in.read();
+                if (next < 0) {
+                    break;
+                }
+                headBytes[headLength++] = (byte) next;
+                if (headLength >= 4
+                        && headBytes[headLength - 4] == '\r' && headBytes[headLength - 3] == '\n'
+                        && headBytes[headLength - 2] == '\r' && headBytes[headLength - 1] == '\n') {
+                    headComplete = true;
+                    break;
+                }
+            }
+            if (!headComplete) {
+                // 头不完整（对端提前断开）或超过 8 KiB：不再解析，直接拒绝。
+                respondError(out, "400 Bad Request", "400");
+                return;
+            }
+            String head = new String(headBytes, 0, headLength, StandardCharsets.UTF_8);
+            int lineEnd = head.indexOf("\r\n");
+            String first = lineEnd < 0 ? head : head.substring(0, lineEnd);
+            String[] parts = first.split(" ");
+            String rawPath = parts.length > 1 ? parts[1] : "/";
+            int q = rawPath.indexOf('?');
+            if (q >= 0) rawPath = rawPath.substring(0, q);
+            if (rawPath.equals("/") || rawPath.isEmpty()) rawPath = "/index.html";
+            if (rawPath.startsWith("/")) rawPath = rawPath.substring(1);
+
+            // 路由优先级与旧实现一致：OpenCode 四个固定路径先用未解码的原始路径匹配。
+            if (rawPath.equals(OpenCodeTransport.PATH) || rawPath.equals(OpenCodeTransport.MODELS_PATH)
+                    || rawPath.equals(OpenCodeTransport.RESPONSES_PATH) || rawPath.equals(OpenCodeTransport.MESSAGES_PATH)) {
+                OpenCodeTransport.serve(head, in, out, PORT);
+                return;
+            }
+            // 只解码一次：正常的百分号编码文件名会还原，'+' 保持原样（Uri.decode 不把它当空格）。
+            String path;
+            try {
+                path = Uri.decode(rawPath);
+            } catch (IllegalArgumentException malformed) {
+                respondError(out, "400 Bad Request", "400");
+                return;
+            }
+            if (!isSafeAssetPath(path)) {
+                respondError(out, "400 Bad Request", "400");
+                return;
+            }
             InputStream asset;
             try {
                 asset = getAssets().open("web/" + path);
             } catch (IOException missing) {
-                byte[] body = "404".getBytes("UTF-8");
-                out.write(("HTTP/1.1 404 Not Found\r\nContent-Length: " + body.length
-                        + "\r\nConnection: close\r\n\r\n").getBytes("UTF-8"));
-                out.write(body);
-                out.flush();
+                respondError(out, "404 Not Found", "404");
                 return;
             }
-            byte[] buf = new byte[8192];
-            java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
-            int r;
-            while ((r = asset.read(buf)) > 0) data.write(buf, 0, r);
-            asset.close();
-            byte[] body = data.toByteArray();
-            String header = "HTTP/1.1 200 OK\r\nContent-Type: " + mime(path) + "\r\nContent-Length: "
-                    + body.length + "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-            out.write(header.getBytes("UTF-8"));
-            out.write(body);
-            out.flush();
+            try (InputStream body = asset) {
+                // asset 拿不到可靠的 Content-Length：用 HTTP/1.1 chunked 边读边写，不再整文件读进内存。
+                String header = "HTTP/1.1 200 OK\r\nContent-Type: " + mime(path)
+                        + "\r\nTransfer-Encoding: chunked\r\nCache-Control: " + cacheControl(path)
+                        + "\r\nConnection: close\r\n\r\n";
+                out.write(header.getBytes(StandardCharsets.US_ASCII));
+                byte[] buffer = new byte[8192];
+                int read;
+                while ((read = body.read(buffer)) != -1) {
+                    if (read == 0) {
+                        continue;
+                    }
+                    out.write(Integer.toHexString(read).getBytes(StandardCharsets.US_ASCII));
+                    out.write(CHUNK_END);
+                    out.write(buffer, 0, read);
+                    out.write(CHUNK_END);
+                }
+                out.write(LAST_CHUNK);
+                out.flush();
+            }
         } catch (IOException ignored) {
         }
     }
 }
-
-
-
-

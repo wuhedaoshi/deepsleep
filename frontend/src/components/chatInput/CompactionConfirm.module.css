@@ -1,0 +1,30 @@
+.text {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.text p {
+  margin: 0;
+}
+
+.meter {
+  color: var(--text-tertiary, #9ca3af);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.restore {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-primary, #4d6bfe);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.restore:disabled {
+  opacity: 0.5;
+  cursor: progress;
+}

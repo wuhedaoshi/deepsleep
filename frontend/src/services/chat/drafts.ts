@@ -26,25 +26,120 @@ type Draft = { text: string; attachments: DraftAttachment[] }
 
 export const EMPTY_DRAFT: Draft = { text: '', attachments: [] }
 
-/** 草稿只保存在本次页面的内存中，独立于会话详情缓存；null 是新对话的草稿。 */
+/** 草稿文本持久化的 localStorage 键，值形如 { [sessionIdOrNewKey]: text }。 */
+const DRAFTS_STORAGE_KEY = 'deepsleep:drafts'
+/** null（新对话）的持久化键，避免与 UUID 会话 id 冲突。 */
+const NEW_DRAFT_KEY = '__new__'
+/** 连续输入时合并写盘，避免每次按键都同步 localStorage。 */
+const DRAFT_WRITE_DELAY = 300
+
+const readStoredDrafts = (): Map<string | null, Draft> => {
+  const drafts = new Map<string | null, Draft>()
+  let raw: string | null = null
+  try {
+    raw = localStorage.getItem(DRAFTS_STORAGE_KEY)
+  } catch {
+    return drafts
+  }
+  if (!raw) {
+    return drafts
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return drafts
+    }
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === 'string' && value.length > 0) {
+        drafts.set(key === NEW_DRAFT_KEY ? null : key, { text: value, attachments: [] })
+      }
+    }
+  } catch {
+    // 损坏的持久化内容直接忽略，草稿回退为内存态。
+  }
+  return drafts
+}
+
+const restoredDrafts = readStoredDrafts()
+
+/** 草稿正文持久化到 localStorage，附件只保留在本次页面的内存中；null 是新对话的草稿。 */
 export const useDrafts = create<{ drafts: Map<string | null, Draft> }>(() => ({
-  drafts: new Map(),
+  drafts: new Map(
+    [...restoredDrafts].map(([sessionId, draft]): [string | null, Draft] => [sessionId, draft])
+  ),
 }))
+
+let draftWriteTimer: ReturnType<typeof setTimeout> | null = null
+
+const serializeDrafts = () => {
+  const entries: [string, string][] = []
+  for (const [sessionId, draft] of useDrafts.getState().drafts) {
+    if (draft.text) {
+      entries.push([sessionId ?? NEW_DRAFT_KEY, draft.text])
+    }
+  }
+  return JSON.stringify(Object.fromEntries(entries))
+}
+
+const writeDrafts = () => {
+  try {
+    localStorage.setItem(DRAFTS_STORAGE_KEY, serializeDrafts())
+  } catch {
+    // 隐私模式、存储被禁用或配额不足时只保留内存草稿。
+  }
+}
+
+const cancelDraftWrite = () => {
+  if (draftWriteTimer !== null) {
+    clearTimeout(draftWriteTimer)
+    draftWriteTimer = null
+  }
+}
+
+const scheduleDraftWrite = () => {
+  cancelDraftWrite()
+  draftWriteTimer = setTimeout(() => {
+    draftWriteTimer = null
+    writeDrafts()
+  }, DRAFT_WRITE_DELAY)
+}
+
+/** 立即同步写盘并取消尚未触发的防抖计时器。 */
+const flushDrafts = () => {
+  cancelDraftWrite()
+  writeDrafts()
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushDrafts()
+    }
+  })
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', flushDrafts)
+}
 
 export const getDraft = (sessionId: string | null): Draft =>
   useDrafts.getState().drafts.get(sessionId) ?? EMPTY_DRAFT
 
-const updateDraft = (sessionId: string | null, update: (draft: Draft) => Draft) =>
-  useDrafts.setState((state) => {
-    const draft = update(state.drafts.get(sessionId) ?? EMPTY_DRAFT)
-    const drafts = new Map(state.drafts)
-    if (draft.text || draft.attachments.length > 0) {
-      drafts.set(sessionId, draft)
-    } else {
-      drafts.delete(sessionId)
-    }
-    return { drafts }
-  })
+const updateDraft = (sessionId: string | null, update: (draft: Draft) => Draft) => {
+  const state = useDrafts.getState()
+  const previous = state.drafts.get(sessionId) ?? EMPTY_DRAFT
+  const draft = update(previous)
+  const drafts = new Map(state.drafts)
+  if (draft.text || draft.attachments.length > 0) {
+    drafts.set(sessionId, draft)
+  } else {
+    drafts.delete(sessionId)
+  }
+  useDrafts.setState({ drafts })
+  if (draft.text !== previous.text) {
+    scheduleDraftWrite()
+  }
+}
 
 export const setDraftText = (sessionId: string | null, text: string) =>
   updateDraft(sessionId, (draft) => ({ ...draft, text }))
@@ -195,12 +290,14 @@ export const removeDraftAttachment = (sessionId: string | null, attachmentId: st
 export const clearSentDraft = (sessionId: string | null) => {
   getDraft(sessionId).attachments.forEach((attachment) => releaseAttachment(attachment, false))
   updateDraft(sessionId, () => EMPTY_DRAFT)
+  flushDrafts()
 }
 
 /** 删除会话或替换历史成功后，释放尚未发送的草稿及上传任务。 */
 export const clearDraft = (sessionId: string | null) => {
   getDraft(sessionId).attachments.forEach((attachment) => releaseAttachment(attachment, true))
   updateDraft(sessionId, () => EMPTY_DRAFT)
+  flushDrafts()
 }
 
 export const clearAllDrafts = () => {
@@ -208,4 +305,5 @@ export const clearAllDrafts = () => {
     draft.attachments.forEach((attachment) => releaseAttachment(attachment, true))
   }
   useDrafts.setState({ drafts: new Map() })
+  flushDrafts()
 }

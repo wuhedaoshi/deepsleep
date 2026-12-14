@@ -191,6 +191,8 @@ export const installLogHandlers = () => {
  * 另外要求旧标记至少 10 秒，避免把「同一秒内刷新页面」当成崩溃。
  */
 const BOOT_KEY = 'deepsleep:boot-state'
+const BOOT_POLICY_KEY = 'deepsleep:boot-policy'
+const BOOT_POLICY = 'shell-ready'
 const BOOT_STALE_MS = 10_000
 /** 连续多少次启动异常就进恢复界面 */
 export const CRASH_LOOP_THRESHOLD = 2
@@ -202,8 +204,9 @@ let bootFailures = 0
 
 export const markBootStart = () => {
   try {
+    const previousPolicy = localStorage.getItem(BOOT_POLICY_KEY)
     const raw = localStorage.getItem(BOOT_KEY)
-    if (raw !== null && raw.startsWith('starting:')) {
+    if (previousPolicy === BOOT_POLICY && raw !== null && raw.startsWith('starting:')) {
       const at = Number(raw.split(':')[1] ?? 0)
       // 只认「够旧的」未完成标记：本次刷新造成的假崩溃不记
       previousBootAt = Number.isFinite(at) && Date.now() - at > BOOT_STALE_MS ? at : null
@@ -212,6 +215,7 @@ export const markBootStart = () => {
       previousBootAt = null
       bootFailures = 0
     }
+    localStorage.setItem(BOOT_POLICY_KEY, BOOT_POLICY)
     localStorage.setItem(FAIL_KEY, String(bootFailures))
     localStorage.setItem(BOOT_KEY, `starting:${Date.now()}`)
   } catch {

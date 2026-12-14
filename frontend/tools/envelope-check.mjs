@@ -225,7 +225,9 @@ for (const [apiMode, search, question] of [
         ? { url: 'https://example.com/article' }
         : { query: question, count: 5, need_content: false }
     )
-    const reply = (await db.loadSession(id)).messages.find((message) => message.role === 'assistant')
+    const reply = (await db.loadSession(id)).messages.find(
+      (message) => message.role === 'assistant'
+    )
     const failed = question === '模拟检索失败'
     assert.equal(reply.clientWeb.status, failed ? 'failed' : 'found')
     assert.equal(
@@ -235,3 +237,236 @@ for (const [apiMode, search, question] of [
   }
 }
 console.log('PASS 两种 API 模式的联网开关和标准模式读链接')
+
+// Exercise custom routing through the same store and stream pipeline as a real send.
+const { setConnection } = await import('../src/services/settings.ts')
+const { transcribe, synthesize } = await import('../src/services/api/speech.ts')
+const { connectionFor } = await import('../src/services/api/connections.ts')
+assert.equal(
+  setConnection('chat', {
+    provider: 'custom',
+    base: 'http://example.com/v1',
+    key: '',
+    model: 'demo',
+  }),
+  false
+)
+assert.equal(
+  setConnection('chat', {
+    provider: 'opencode',
+    base: '',
+    key: 'mock-chat-key',
+    model: 'deepseek-v4-pro',
+  }),
+  true
+)
+for (const service of ['search', 'fetch']) {
+  assert.equal(
+    setConnection(service, {
+      provider: 'tavily',
+      base: '',
+      key: 'mock-' + service + '-key',
+      model: '',
+    }),
+    true
+  )
+}
+for (const service of ['asr', 'tts']) {
+  assert.equal(
+    setConnection(service, {
+      provider: 'custom',
+      base: 'https://voice.example.com/' + service,
+      key: 'mock-' + service + '-key',
+      model: '',
+    }),
+    true
+  )
+}
+assert.ok(
+  !JSON.parse(localStorage.getItem('deepsleep:service-connections')).chat.base.includes(
+    'mock-chat-key'
+  )
+)
+const standardFetch = globalThis.fetch
+const routed = []
+globalThis.__deepsleepNative = { getOpenCodeNonce: () => 'mock-native-nonce' }
+globalThis.fetch = async (url, init) => {
+  if (
+    !url.includes('tavily.com') &&
+    !url.includes('voice.example.com') &&
+    url !== '/api/opencode/chat'
+  ) {
+    return standardFetch(url, init)
+  }
+  const record = { url, headers: new Headers(init.headers), body: init.body }
+  routed.push(record)
+  if (url.endsWith('/search')) {
+    return Response.json({
+      results: [{ url: 'https://example.com/result', content: 'Tavily source' }],
+    })
+  }
+  if (url.endsWith('/extract')) {
+    return Response.json({
+      results: [{ url: 'https://example.com/article', raw_content: 'Tavily excerpt' }],
+    })
+  }
+  if (url.endsWith('/asr')) {
+    assert.ok(init.body instanceof FormData)
+    return Response.json({ text: 'recognized audio' })
+  }
+  if (url.endsWith('/tts')) {
+    return new Response(new Uint8Array([1, 2]))
+  }
+  assert.equal(record.headers.get('x-deepsleep-opencode'), 'mock-native-nonce')
+  const chunks = [
+    { id: 'custom', choices: [{ delta: { reasoning_content: 'reason' }, finish_reason: null }] },
+    { id: 'custom', choices: [{ delta: { content: 'Compatible reply' }, finish_reason: 'stop' }] },
+  ]
+  return new Response(chunks.map((chunk) => 'data: ' + JSON.stringify(chunk) + '\n\n').join(''), {
+    headers: { 'Content-Type': 'text/event-stream' },
+  })
+}
+for (const [apiMode, search, question, expected] of [
+  ['standard', true, '混合检索', ['https://api.tavily.com/search', '/api/opencode/chat']],
+  [
+    'standard',
+    true,
+    '看看 https://example.com/article',
+    ['https://api.tavily.com/extract', '/api/opencode/chat'],
+  ],
+  ['standard', false, '只聊天', ['/api/opencode/chat']],
+  ['extended', false, '使用默认服务', []],
+]) {
+  useSettings.setState({ apiMode, search })
+  routed.length = 0
+  setDraftText(null, question)
+  sendMessage(null)
+  const id = useChatStore.getState().activeId
+  await waitIdle(id)
+  assert.deepEqual(
+    routed.map((call) => call.url),
+    expected
+  )
+  if (apiMode === 'standard') {
+    const chat = routed.at(-1)
+    assert.equal(chat.headers.get('authorization'), 'Bearer mock-chat-key')
+    const body = JSON.parse(chat.body)
+    assert.equal(body.model, 'deepseek-v4-pro')
+    assert.equal(body.tools, undefined)
+    assert.equal(body.safety_check, undefined)
+    assert.ok(!chat.body.includes('mock-'))
+    const reply = (await db.loadSession(id)).messages.find(
+      (message) => message.role === 'assistant'
+    )
+    assert.equal(reply.requestPreferences.externalModel, 'deepseek-v4-pro')
+    assert.ok(JSON.stringify(reply.blocks).includes('Compatible reply'))
+    if (search) {
+      assert.equal(
+        routed[0].headers.get('authorization'),
+        'Bearer mock-' + (question.includes('https://') ? 'fetch' : 'search') + '-key'
+      )
+      assert.ok(
+        chat.body.includes(question.includes('https://') ? 'Tavily excerpt' : 'Tavily source')
+      )
+    }
+  }
+}
+useSettings.setState({ apiMode: 'standard' })
+routed.length = 0
+const settings = useSettings.getState()
+const audio = new Blob([new Uint8Array([1, 2])])
+const controller = new AbortController()
+assert.equal(
+  await transcribe('', audio, controller.signal, connectionFor(settings, 'asr')),
+  'recognized audio'
+)
+const speech = await synthesize(
+  '',
+  'hello',
+  'stella',
+  controller.signal,
+  connectionFor(settings, 'tts')
+)
+assert.deepEqual((await speech.getReader().read()).value, new Uint8Array([1, 2]))
+assert.deepEqual(
+  routed.map((call) => call.headers.get('authorization')),
+  ['Bearer mock-asr-key', 'Bearer mock-tts-key']
+)
+assert.equal(setConnection('chat', null), true)
+assert.equal(connectionFor(useSettings.getState(), 'chat'), undefined)
+console.log(
+  'PASS standard-mode providers, native OpenCode route, isolated keys, web lookup, voice, and reset'
+)
+
+const { streamCompatibleChat } = await import('../src/services/api/compatibleChat.ts')
+const { fetchProviderModels } = await import('../src/services/api/modelCatalog.ts')
+const signal = new AbortController().signal
+const connection = { provider: 'opencode', base: 'https://opencode.ai/inference/openai/v1', key: 'mock-open', model: 'gpt-example', effort: 'high' }
+const requestBody = { max_tokens: 4096, system: 'System message', model: 'deepseek-flash', messages: [{role:'user',content:'Hello'}] }
+const sse = (frames) => new Response(frames.map((frame) => 'data: ' + JSON.stringify(frame) + '\n\n').join(''), {
+  headers: { 'content-type': 'text/event-stream' },
+})
+globalThis.fetch = async (url, init) => {
+  if (url === '/api/opencode/models') {
+    return Response.json({opencode:{models:{
+      sample: {id:'gpt-example',api:{responses:{}},capabilities:{reasoning:{effort:['low','high']}}},
+      claude: {id:'claude-example',api:{messages:{}}},
+      free: {id:'example-free',api:{'chat-completions':{}}},
+      gemini: {id:'gemini-example',api:{'generate-content':{}}},
+    }}})
+  }
+  const body = JSON.parse(init.body)
+  if (url === '/api/opencode/responses') {
+    assert.deepEqual(body.reasoning, { effort: 'high' })
+    assert.equal(body.max_output_tokens, 4096)
+    assert.equal(body.input.at(-1).content, 'Hello')
+    assert.equal(body.messages, undefined)
+    return sse([
+      {type:'response.created',response:{id:'r-1'}},
+      {type:'response.output_text.delta',delta:'Responses works'},
+      {type:'response.completed',response:{usage:{input_tokens:25,output_tokens:5,input_tokens_details:{cached_tokens:5}}}},
+    ])
+  }
+  if (url === '/api/opencode/messages') {
+    assert.equal(body.system, 'System message')
+    assert.equal(body.max_tokens, 4096)
+    assert.equal(body.messages.length, 1)
+    assert.equal(body.reasoning, undefined)
+    return sse([
+      {type:'message_start',message:{id:'m-1',model:'claude-example',usage:{input_tokens:10,output_tokens:0}}},
+      {type:'content_block_start',index:0,content_block:{type:'text',text:'Messages works'}},
+      {type:'content_block_stop',index:0},
+      {type:'message_delta',delta:{stop_reason:'end_turn',stop_sequence:null},usage:{output_tokens:6}},
+      {type:'message_stop'},
+    ])
+  }
+  if (url === '/api/opencode/chat') {
+    assert.deepEqual(body.stream_options,{include_usage:true})
+    assert.equal(body.max_tokens, 4096)
+    return sse([
+      {id:'chat-1',choices:[{delta:{content:'Chat Completions works'},finish_reason:'stop'}]},
+      {choices:[],usage:{prompt_tokens:30,completion_tokens:7}},
+    ])
+  }
+  assert.equal(url, 'https://api.siliconflow.cn/v1/chat/completions')
+  assert.equal(body.reasoning_effort,'max')
+  assert.equal(body.max_tokens, undefined)
+  assert.equal(body.enable_thinking,true)
+  return sse([{choices:[{delta:{content:'SiliconFlow works'},finish_reason:'stop'}]}])
+}
+const catalog = await fetchProviderModels('opencode','mock-open',signal)
+assert.deepEqual(catalog.models,['claude-example','gpt-example'])
+assert.deepEqual(catalog.routes['gpt-example'],{protocol:'responses',efforts:['low','high']})
+for (const [route, expected, output] of [
+  [connection, 'Responses works', 5],
+  [{...connection, model:'claude-example', protocol:'messages'}, 'Messages works', 6],
+  [{...connection, model:'chat-example', protocol:'chat-completions'}, 'Chat Completions works',7],
+  [{...connection, provider:'siliconflow', base:'https://api.siliconflow.cn/v1', model:'deepseek-ai/DeepSeek-V4-Flash', effort:'max'},'SiliconFlow works',undefined],
+]) {
+  const events=[]
+  for await (const event of streamCompatibleChat(route, requestBody, signal)) events.push(event)
+  assert.ok(JSON.stringify(events).includes(expected))
+  assert.equal(events.find((event) => event.type === 'message_delta')?.usage?.output_tokens,output)
+  assert.equal(events.at(-1).type,'message_stop')
+}
+console.log('PASS OpenCode catalog and three protocol routes, final usage, and SiliconFlow effort')

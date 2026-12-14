@@ -17,6 +17,7 @@ export type ImportedFile = { id: string; blob: Blob }
 export type ImportOptions = {
   /** 是否把图片等原件一起写入本地库；关闭时附件只留元数据，聊天里显示文件名 */
   includeAttachments: boolean
+  localSnapshot?: boolean
   /** 断点续传：这些会话 id 已经在库里，直接跳过 */
   done?: readonly string[]
 }
@@ -53,7 +54,8 @@ const bySize = (left: ArchiveRef, right: ArchiveRef): number => left.bytes - rig
 const referencedFiles = (
   archive: HistoryArchive,
   session: Session,
-  sessionId: string
+  sessionId: string,
+  strict: boolean
 ): { id: string; attachment: ArchiveAttachment }[] => {
   const wanted: { id: string; attachment: ArchiveAttachment }[] = []
   const seen = new Set<string>()
@@ -61,12 +63,27 @@ const referencedFiles = (
     if (message.role !== 'user') {
       continue
     }
+    if (!Array.isArray(message.files)) {
+      if (strict) {
+        throw new BackupError('backupIncomplete')
+      }
+      continue
+    }
     for (const file of message.files) {
+      if (file === null || typeof file !== 'object' || typeof file.id !== 'string') {
+        if (strict) {
+          throw new BackupError('backupIncomplete')
+        }
+        continue
+      }
       if (seen.has(file.id)) {
         continue
       }
       const attachment = archive.fileOf(sessionId, file.id)
       if (attachment === undefined) {
+        if (strict && archive.expectsAttachment(sessionId, file.id)) {
+          throw new BackupError('backupIncomplete')
+        }
         continue
       }
       seen.add(file.id)
@@ -80,14 +97,18 @@ const referencedFiles = (
 const readFiles = async (
   archive: HistoryArchive,
   session: Session,
-  sessionId: string
+  sessionId: string,
+  strict: boolean
 ): Promise<ImportedFile[]> => {
-  const wanted = referencedFiles(archive, session, sessionId)
+  const wanted = referencedFiles(archive, session, sessionId, strict)
   const files: ImportedFile[] = []
   for (let at = 0; at < wanted.length; at += FILE_CONCURRENCY) {
     const batch = await Promise.all(
       wanted.slice(at, at + FILE_CONCURRENCY).map(async (item) => {
-        const blob = await archive.attachmentBlob(item.attachment)
+        const blob = await archive.attachmentBlob(item.attachment, strict)
+        if (strict && blob === undefined) {
+          throw new BackupError('backupIncomplete')
+        }
         return blob === undefined ? undefined : { id: item.id, blob }
       })
     )
@@ -110,6 +131,11 @@ export const runImport = async (
   options: ImportOptions,
   onProgress?: (progress: ImportProgress) => void
 ): Promise<ImportResult> => {
+  const strict = options.localSnapshot === true
+  if (strict) {
+    // 私有快照必须在写入任何暂存记录之前完整校验；普通导入不调用，保持原有容错。
+    await archive.validateLocalSnapshot()
+  }
   const alreadyDone = new Set(options.done ?? [])
   const refs = [...archive.refs].sort(bySize)
   const total = refs.length
@@ -143,9 +169,9 @@ export const runImport = async (
     try {
       // 走 `archive.sessionOf`：它会在转换前按 export_path 绑定附件 id，
       // 直接调 `sessionFromArchive` 会绕过绑定，附件原件全查不到（MIME 也是空）。
-      session = await archive.sessionOf(ref)
+      session = await archive.sessionOf(ref, strict)
     } catch (error) {
-      if (error instanceof BackupError) {
+      if (!strict && error instanceof BackupError) {
         skipped += 1
         bytes += ref.bytes
         report('')
@@ -160,7 +186,7 @@ export const runImport = async (
       ...(ref.pinned ? { pinned: true } : {}),
     }
     const originals = options.includeAttachments
-      ? await readFiles(archive, merged, ref.id)
+      ? await readFiles(archive, merged, ref.id, strict)
       : []
     await sink.putSession(merged, originals)
     imported += 1
