@@ -319,9 +319,7 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(true);
         s.setAllowContentAccess(true);
         s.setTextZoom(100);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-        }
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         web.setWebViewClient(new WebViewClient() {
             /**
              * 渲染进程被系统回收（导入大归档时最容易触发）后，这个 WebView 已经废了：
@@ -330,13 +328,13 @@ public class MainActivity extends Activity {
              */
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-        appendLogLine(javaDate()
-                + " ERROR [native] renderer 被杀 didCrash=" + detail.didCrash());
-                if (snapshot != null) {
-                    snapshot.noteRendererGone(detail.didCrash());
-                }
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
                     return false;
+                }
+                boolean crashed = detail.didCrash();
+                appendLogLine(javaDate() + " ERROR [native] renderer 被杀 didCrash=" + crashed);
+                if (snapshot != null) {
+                    snapshot.noteRendererGone(crashed);
                 }
                 // 把这个已经失效的 WebView 从视图树摘掉再销毁，然后重建 Activity：
                 // onCreate 会重新建 WebView 并连本地服务，IndexedDB 里的数据不受影响。
@@ -391,6 +389,9 @@ public class MainActivity extends Activity {
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request,
                                         WebResourceError error) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                    return;
+                }
                 appendLogLine(javaDate()
                         + " ERROR [native] onReceivedError " + error.getErrorCode()
                         + " " + error.getDescription() + " " + request.getUrl());
@@ -553,7 +554,7 @@ public class MainActivity extends Activity {
         // GC 之后 JS 侧的调用会报 “Java bridge method can't be invoked on a non-injected object”
         // ——导入 364 MB 归档之后内存压力一大就复现，导出正好撞上。
         if (privateBackups == null) privateBackups = new PrivateBackups(getNoBackupFilesDir());
-        nativeBridge = new Object() {
+        class NativeBridge {
             @JavascriptInterface public void setWebThemeDark(boolean dark) {
                 runOnUiThread(() -> applyWebBackground(dark));
             }
@@ -758,8 +759,10 @@ public class MainActivity extends Activity {
                 File dir = logDir();
                 return dir == null ? "" : new File(dir, LOG_FILE).getAbsolutePath();
             }
-        };
-        web.addJavascriptInterface(nativeBridge, "__deepsleepNative");
+        }
+        NativeBridge bridge = new NativeBridge();
+        nativeBridge = bridge;
+        web.addJavascriptInterface(bridge, "__deepsleepNative");
         // 守卫只做观测：不切绘制路径、不 recreate。上一版会自动恢复，
         // 在浅色主题（本来就是白底）上被误判成白屏，导致 recreate 无限循环。
         blankGuard = new BlankScreenGuard(this, web, new BlankScreenGuard.Host() {
@@ -970,6 +973,11 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || snapshot == null || !snapshot.pageCommitted()) {
             return;
         }
+        observeForegroundFrame(current);
+    }
+
+    @android.annotation.TargetApi(Build.VERSION_CODES.M)
+    private void observeForegroundFrame(final WebView current) {
         final long frameId = ++foregroundFrameRequest;
         final long start = android.os.SystemClock.elapsedRealtime();
         current.postVisualStateCallback(frameId, new WebView.VisualStateCallback() {
@@ -1086,7 +1094,7 @@ public class MainActivity extends Activity {
 
     /** 保存对话框的 MIME：日志是纯文本，归档才是 zip */
     private static String mimeFor(String name) {
-        String lower = name == null ? "" : name.toLowerCase();
+        String lower = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
         if (lower.endsWith(".txt") || lower.endsWith(".log")) {
             return "text/plain";
         }

@@ -280,13 +280,17 @@ final class DiagnosticSnapshot {
         });
     }
 
-    /** 抓窗口真实像素：证明「屏幕上有什么」 */
     /** 抓窗口真实像素：证明「屏幕上有什么」。限流 + 统计走后台。 */
     private void measureScreen(final String reason) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             sink.write("[snap] ⑥ 屏幕: PixelCopy 需要 Android 8+");
             return;
         }
+        measureWindowPixels(reason);
+    }
+
+    @android.annotation.TargetApi(Build.VERSION_CODES.O)
+    private void measureWindowPixels(final String reason) {
         if (!capturing.compareAndSet(false, true)) {
             sink.write("[snap] ⑥ 屏幕: 上一次抓屏未结束，跳过（避免内存峰值）");
             return;
@@ -426,6 +430,11 @@ final class DiagnosticSnapshot {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || pageJson == null) {
             return;
         }
+        measureLandmarkPixels(pageJson);
+    }
+
+    @android.annotation.TargetApi(Build.VERSION_CODES.O)
+    private void measureLandmarkPixels(String pageJson) {
         String tag = "?";
         try {
             org.json.JSONObject root = new org.json.JSONObject(pageJson);

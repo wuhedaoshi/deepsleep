@@ -147,10 +147,6 @@ final class BlankScreenGuard {
     // ---- 证据采集（只读） -------------------------------------------------------
 
     private void askTextLength(final TextCallback callback) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.KITKAT) {
-            callback.onText(0);
-            return;
-        }
         web.evaluateJavascript(
                 "(function(){try{var b=document.body;return b?(b.innerText||'').trim().length:0}"
                         + "catch(e){return 0}})()",
@@ -174,6 +170,11 @@ final class BlankScreenGuard {
             callback.onSample(0, true);
             return;
         }
+        sampleWindowPixels(callback);
+    }
+
+    @android.annotation.TargetApi(Build.VERSION_CODES.O)
+    private void sampleWindowPixels(final SampleCallback callback) {
         int[] location = new int[2];
         web.getLocationInWindow(location);
         int width = Math.max(1, web.getWidth());
