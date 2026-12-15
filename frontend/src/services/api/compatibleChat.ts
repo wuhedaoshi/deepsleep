@@ -9,7 +9,7 @@ const stopReason = (reason: string): StopReason => {
   if (reason === 'length') {
     return 'max_tokens'
   }
-  if (reason === 'content_filter') {
+  if (reason === 'content_filter' || reason === 'refusal') {
     return 'refusal'
   }
   if (reason === 'tool_calls') {
@@ -17,6 +17,13 @@ const stopReason = (reason: string): StopReason => {
   }
   return 'end_turn'
 }
+
+// Responses 即使正常完成也可能只在最终输出中标记拒答。
+const containsRefusal = (output: unknown): boolean =>
+  Array.isArray(output) && output.some((item) =>
+    Array.isArray(item?.content) &&
+    item.content.some((part: { type?: string } | null) => part?.type === 'refusal')
+  )
 
 export async function* streamCompatibleChat(
   connection: Connection,
@@ -119,6 +126,7 @@ export async function* streamCompatibleChat(
   const opened = new Set<number>()
   let started = false
   let reason: StopReason | undefined
+  let refused = false
   let usage: MessageUsage | undefined
   let responseId = ''
   try {
@@ -154,14 +162,14 @@ export async function* streamCompatibleChat(
           const error = chunk.response?.error ?? chunk
           throw new ApiError('stream', typeof error.message === 'string' ? error.message : '')
         }
+        if (chunk?.type === 'response.refusal.delta' || chunk?.type === 'response.refusal.done') {
+          refused = true
+        }
         if (chunk?.type === 'response.completed' || chunk?.type === 'response.incomplete') {
           usage = normalizeUsage(chunk.response?.usage)
-          reason =
-            chunk.type === 'response.completed'
-              ? 'end_turn'
-              : chunk.response?.incomplete_details?.reason === 'content_filter'
-                ? 'refusal'
-                : 'max_tokens'
+          refused ||= chunk.response?.incomplete_details?.reason === 'content_filter' ||
+            containsRefusal(chunk.response?.output)
+          reason = chunk.type === 'response.completed' ? 'end_turn' : 'max_tokens'
           break
         }
       } else {
@@ -169,6 +177,7 @@ export async function* streamCompatibleChat(
         if (!choice) {
           continue
         }
+        refused ||= typeof choice.delta?.refusal === 'string' && choice.delta.refusal.length > 0
       }
       const reasoning =
         protocol === 'responses'
@@ -181,7 +190,7 @@ export async function* streamCompatibleChat(
           ? chunk?.type === 'response.output_text.delta' || chunk?.type === 'response.refusal.delta'
             ? chunk.delta
             : undefined
-          : choice.delta?.content
+          : (choice.delta?.content ?? choice.delta?.refusal)
       if (!started && (typeof content === 'string' || typeof reasoning === 'string' || choice)) {
         started = true
         yield {
@@ -239,7 +248,7 @@ export async function* streamCompatibleChat(
   for (const index of opened) {
     yield { type: 'content_block_stop', index }
   }
-  yield { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: null }, usage }
+  yield { type: 'message_delta', delta: { stop_reason: refused ? 'refusal' : reason, stop_sequence: null }, usage }
   yield { type: 'message_stop' }
 }
 

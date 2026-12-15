@@ -164,6 +164,8 @@ export type Session = {
   pinned?: boolean
   /** 当前生效的压缩检查点；没有就是没压过 */
   compaction?: SessionCompaction
+  /** 恢复原文后，下一次聊天请求跳过自动压缩。 */
+  sendFullHistoryOnce?: true
 }
 
 /** 会话列表元数据；消息只在打开会话时加载。 */

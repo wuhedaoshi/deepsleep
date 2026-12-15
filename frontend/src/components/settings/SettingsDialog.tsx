@@ -688,15 +688,10 @@ const ImportConfirm = ({
         <span>{t('historyImportAttachments')}</span>
       </label>
       <div className={styles.importConfirmHint}>{t('historyImportAttachmentsHint')}</div>
-      <label className={styles.importConfirmToggle}>
-        <input
-          type="checkbox"
-          checked={historyImport.restoreProviders}
-          onChange={historyImport.toggleRestoreProviders}
-        />
-        <span>{t('historyImportRestoreProviders')}</span>
-      </label>
-      <div className={styles.importConfirmHint}>{t('historyImportRestoreProvidersHint')}</div>
+      <RestoreProvidersToggle
+        checked={historyImport.restoreProviders}
+        onChange={historyImport.toggleRestoreProviders}
+      />
     </Modal>
   )
 }
@@ -792,13 +787,26 @@ const errorStatus = (key: TranslationKey, error: unknown): Status => ({
   error: true,
 })
 
+const RestoreProvidersToggle = ({ checked, onChange }: { checked: boolean; onChange: () => void }) => {
+  const t = useTranslate()
+  return (
+    <>
+      <label className={styles.importConfirmToggle}>
+        <input type="checkbox" checked={checked} onChange={onChange} />
+        <span>{t('historyImportRestoreProviders')}</span>
+      </label>
+      <div className={styles.importConfirmHint}>{t('historyImportRestoreProvidersHint')}</div>
+    </>
+  )
+}
+
 const PrivateBackupSetting = ({ disabled }: { disabled: boolean }) => {
   const t = useTranslate()
   const enabled = useSettings((state) => state.autoBackupEnabled)
   const [restoring, setRestoring] = useState(false)
   const [backups, setBackups] = useState(listPrivateBackups)
   const [selection, setSelection] = useState('')
-  const [confirmation, setConfirmation] = useState<(typeof backups)[number]>()
+  const [confirmation, setConfirmation] = useState<(typeof backups)[number] & { restoreProviders: boolean }>()
   useEffect(() => {
     const update = () => setBackups(listPrivateBackups())
     window.addEventListener(PRIVATE_BACKUPS_CHANGED, update)
@@ -844,7 +852,7 @@ const PrivateBackupSetting = ({ disabled }: { disabled: boolean }) => {
             variant="outlined"
             size="m"
             disabled={disabled || restoring || !selected}
-            onClick={() => setConfirmation(selected)}
+            onClick={() => setConfirmation({ ...selected, restoreProviders: false })}
           >
             {t('privateBackupRestore')}
           </Button>
@@ -866,7 +874,7 @@ const PrivateBackupSetting = ({ disabled }: { disabled: boolean }) => {
                 onClick={() => {
                   setConfirmation(undefined)
                   setRestoring(true)
-                  void restorePrivateBackup(confirmation.name).then(
+                  void restorePrivateBackup(confirmation.name, confirmation.restoreProviders).then(
                     () => showToast({ key: 'privateBackupRestored' }),
                     () => showToast({ key: 'privateBackupFailed' })
                   ).finally(() => setRestoring(false))
@@ -880,7 +888,10 @@ const PrivateBackupSetting = ({ disabled }: { disabled: boolean }) => {
           <div className={styles.importConfirmText}>
             {t('privateBackupConfirm', { date: new Date(confirmation.timestamp).toLocaleString() })}
           </div>
-          <div className={styles.importConfirmHint}>{t('privateBackupConfirmProviders')}</div>
+          <RestoreProvidersToggle
+            checked={confirmation.restoreProviders}
+            onChange={() => setConfirmation({ ...confirmation, restoreProviders: !confirmation.restoreProviders })}
+          />
         </Modal>
       )}
     </>

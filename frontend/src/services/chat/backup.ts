@@ -225,10 +225,10 @@ export const setAutomaticBackups = (enabled: boolean) => {
   }
 }
 
-export const restorePrivateBackup = async (name?: string): Promise<ImportResult> => {
+export const restorePrivateBackup = async (name?: string, restoreProviders = false): Promise<ImportResult> => {
   const source = openPrivateBackup(name)
   if (!source) {
     throw new Error('PRIVATE_BACKUP_MISSING')
   }
-  return importHistory(source, { includeAttachments: true, localSnapshot: true, restoreProviders: true })
+  return importHistory(source, { includeAttachments: true, localSnapshot: true, restoreProviders })
 }

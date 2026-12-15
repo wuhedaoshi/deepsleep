@@ -548,6 +548,8 @@ export type CompactionEnvelope = {
 }
 
 export type CompactionOptions = {
+  /** 手动确认只授权预览范围的一次请求。 */
+  manual?: boolean
   /** 溢出恢复：忽略保留预算，压掉除最新一轮之外的全部（DSH 的「一次最大平衡头部缩减」） */
   urgent?: boolean
   /** 与主请求同形的信封字段；缺省从会话里推断 */
@@ -606,7 +608,7 @@ export const compactSession = async (
         throw error
       }
       // Preserve every uncompressed turn. If the summarizer itself overflows, shorten its prefix.
-      if (retry < 3 && range.rounds.length > 1 && isContextOverflowError(error)) {
+      if (!options.manual && retry < 3 && range.rounds.length > 1 && isContextOverflowError(error)) {
         const shorter = range.rounds.slice(0, Math.ceil(range.rounds.length / 2))
         range = { rounds: shorter, upToMessageId: shorter[shorter.length - 1][1].id }
         continue

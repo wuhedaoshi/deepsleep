@@ -35,8 +35,6 @@ export const en = {
   privateBackupNone: 'No automatic backup available',
   privateBackupRestore: 'Restore backup',
   privateBackupConfirm: 'Restore the backup from {date} and replace current local chats and attachments?',
-  privateBackupConfirmProviders:
-    'Provider assignments from the backup are restored only where this device has none; API keys are never overwritten.',
   privateBackupRestored: 'Automatic backup restored',
   privateBackupFailed: 'Restore failed. Current history was preserved.',
   storageWarning: 'Local history may have been cleared or moved. Import a backup from Data management.',
@@ -95,6 +93,8 @@ export const en = {
   compactDone: 'Context compacted',
   compactNothing: 'Nothing to compact yet (at least two complete rounds are needed)',
   compactFailed: 'Compaction failed, retry later',
+  compactFailedSave: 'Could not save. The previous context was kept. Check available storage and retry.',
+  compactFailedOverflow: 'The preview exceeds the context limit. No retry was made. Try a model with a larger window.',
   compactFailedNoKey: 'No API key is available to generate a summary',
   compactFailedEmptySummary: 'The summary was empty; original history kept',
   compactFailedTruncated: 'The summary was truncated; original history kept',
@@ -114,7 +114,7 @@ export const en = {
   compactCancelTooltip: 'Cancel compaction',
   compactRestoreAction: 'Restore uncompacted',
   compactRestoreHint:
-    'This conversation uses a summary in place of older history. Restoring sends the full history again; no local messages are deleted.',
+    'A summary currently replaces older messages. Restoring sends the full history and skips auto-compaction for the next request only. Local messages are kept.',
   compactRestored: 'Compaction removed; the next request will include the full history',
   contextCompacting: 'Compacting…',
   contextUsageCompacted: 'Context compacted (earlier history summarized into a checkpoint)',

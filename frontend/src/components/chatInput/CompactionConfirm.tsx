@@ -48,7 +48,7 @@ export const CompactionConfirm = () => {
         closeCompactionPrompt()
         showToast({ key: 'compactRestored' })
       } else {
-        showToast({ key: 'compactFailed' })
+        showToast({ key: 'compactFailedSave' })
       }
     } finally {
       setRestoring(false)

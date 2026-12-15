@@ -204,6 +204,7 @@ try {
   dialog = page.locator('[role="dialog"][aria-modal="true"]')
   await dialog.getByText('没有可压缩的历史').waitFor()
   assert.match(await dialog.innerText(), /当前会话正在用一份摘要代替较早的历史/)
+  assert.match(await dialog.innerText(), /跳过一次自动压缩/)
   await dialog.getByRole('button', { name: '恢复未压缩', exact: true }).click()
   await page.getByText('已恢复未压缩上下文，下次发送会携带完整历史', { exact: true }).waitFor()
   await waitFor(
@@ -223,7 +224,7 @@ try {
         db.close()
         return value
       }, sessionId)
-      return saved !== undefined && saved.compaction === undefined
+      return saved?.sendFullHistoryOnce === true && saved.compaction === undefined
     },
     '恢复未压缩应删除检查点'
   )

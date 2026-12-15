@@ -157,7 +157,8 @@ const getStreamController = (id: string) => {
 }
 
 const sameSummary = (a: SessionSummary, b: SessionSummary) =>
-  a.title === b.title && a.createdAt === b.createdAt && a.updatedAt === b.updatedAt
+  a.title === b.title && a.createdAt === b.createdAt && a.updatedAt === b.updatedAt &&
+  Boolean(a.pinned) === Boolean(b.pinned)
 
 const sessionAccess = new Map<string, number>()
 const unsavedSessions = new Set<string>()
@@ -262,17 +263,28 @@ const refreshWatermark = (action: 'save' | 'delete') => {
   }).catch(db.reportStorageError('count saved sessions'))
 }
 
-const saveJobs = new Map<string, symbol>()
+const saveJobs = new Map<string, { epoch: number; staging: boolean; resave: boolean }>()
 const saveRetryDelays = [200, 600, 1500]
 
-/** 保存会话；返回最近一次任务是否成功落盘（被更新任务替换或被删除时返回 false）。 */
-const persist = (sessionId: string): Promise<boolean> => {
+/** stage 只构造候选快照。写盘成功再合入缓存，避免保存失败的摘要被下次发送使用。 */
+const saveSession = (
+  sessionId: string,
+  stage?: (session: Session) => Session,
+  signal?: AbortSignal
+): Promise<boolean> => {
   if (!getSession(sessionId) || deletingSessions.has(sessionId)) {
     return Promise.resolve(false)
   }
-  unsavedSessions.add(sessionId)
   const epoch = historyEpoch
-  const job = Symbol()
+  const active = saveJobs.get(sessionId)
+  // 摘要提交期间的置顶、改名等仍可修改缓存，等提交结束再保存最新状态。
+  if (active?.epoch === epoch && active.staging) {
+    active.resave = true
+    return Promise.resolve(false)
+  }
+  const wasDirty = unsavedSessions.has(sessionId)
+  unsavedSessions.add(sessionId)
+  const job = { epoch, staging: !!stage, resave: false }
   saveJobs.set(sessionId, job)
   const isCurrent = () => epoch === historyEpoch && saveJobs.get(sessionId) === job &&
     !deletingSessions.has(sessionId)
@@ -283,9 +295,17 @@ const persist = (sessionId: string): Promise<boolean> => {
         if (!session) {
           return false
         }
+        if (signal?.aborted) {
+          job.resave ||= wasDirty
+          if (!job.resave) {
+            unsavedSessions.delete(sessionId)
+          }
+          return false
+        }
         const files = pendingFiles.get(sessionId)
+        const candidate = stage ? stage(session) : session
         try {
-          await db.saveSession(session, files)
+          await db.saveSession(candidate, files)
         } catch (error) {
           if (!isCurrent()) {
             return false
@@ -301,6 +321,10 @@ const persist = (sessionId: string): Promise<boolean> => {
             await new Promise((resolve) => setTimeout(resolve, delay))
             continue
           }
+          if (stage && !wasDirty && !job.resave) {
+            unsavedSessions.delete(sessionId)
+            return false
+          }
           set((state) => ({
             sessionSaveErrors: { ...state.sessionSaveErrors, [sessionId]: true },
           }))
@@ -309,6 +333,9 @@ const persist = (sessionId: string): Promise<boolean> => {
         if (!isCurrent()) {
           return false
         }
+        if (stage) {
+          updateSession(sessionId, (current) => current === session ? candidate : stage(current))
+        }
         refreshWatermark('save')
         noteSearchSessionChanged(sessionId)
         void import('./backup.js').then(({ scheduleAutoBackup }) => scheduleAutoBackup())
@@ -316,7 +343,7 @@ const persist = (sessionId: string): Promise<boolean> => {
         if (pendingFiles.get(sessionId) === files) {
           pendingFiles.delete(sessionId)
         }
-        if (getSession(sessionId) === session) {
+        if (getSession(sessionId) === candidate) {
           unsavedSessions.delete(sessionId)
           set((state) => ({
             sessionSaveErrors: Object.fromEntries(
@@ -331,10 +358,15 @@ const persist = (sessionId: string): Promise<boolean> => {
     } finally {
       if (saveJobs.get(sessionId) === job) {
         saveJobs.delete(sessionId)
+        if (job.resave && epoch === historyEpoch && unsavedSessions.has(sessionId)) {
+          void saveSession(sessionId)
+        }
       }
     }
   })()
 }
+
+const persist = (sessionId: string) => saveSession(sessionId)
 
 export const retrySaveSessions = () => {
   if (!get().importingHistory) {
@@ -496,11 +528,11 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
         throw new Error(`Session ${id} is missing from local storage`)
       }
       const settled = settleInterrupted(normalizeSession(stored))
-      // 读取期间可能已在列表重命名，保留最新元数据，不能让旧读取覆盖它。
+      // 读取期间可能已在列表重命名或置顶。列表操作单独落盘，只需回写消息修正。
       const session = sameSummary(settled, summary) ? settled : { ...settled, ...summary }
       touchSession(id)
       set((state) => ({ sessionCache: { ...state.sessionCache, [id]: session } }))
-      if (session !== stored) {
+      if (settled !== stored) {
         persist(id)
       }
       trimSessionCache()
@@ -657,6 +689,11 @@ export const selectSession = (id: string, messageId?: string) => {
       }
       const revealed = revealMessage(session, jump.messageId)
       if (revealed !== session) {
+        if (sessionCompacting(id)) {
+          set({ messageJump: null })
+          showToast({ key: 'contextCompacting' })
+          return
+        }
         updateSession(id, () => revealed)
         persist(id)
       }
@@ -885,19 +922,16 @@ export const clearCompaction = async (sessionId: string): Promise<boolean> => {
   if (!session?.compaction) {
     return false
   }
-  updateSession(sessionId, (current) => {
-    if (!current.compaction) {
-      return current
-    }
-    const next = { ...current }
-    delete next.compaction
-    return next
-  })
-  if (await persist(sessionId)) {
-    return true
+  set((state) => ({ compacting: { ...state.compacting, [sessionId]: true } }))
+  try {
+    return await saveSession(sessionId, (current) => {
+      const next: Session = { ...current, sendFullHistoryOnce: true }
+      delete next.compaction
+      return next
+    })
+  } finally {
+    set((state) => ({ compacting: { ...state.compacting, [sessionId]: false } }))
   }
-  // 保存任务被后续写入替换时不算失败；只有仍然挂着未保存状态或保存报错才提示失败。
-  return get().sessionSaveErrors[sessionId] !== true && !unsavedSessions.has(sessionId)
 }
 
 /**
@@ -932,6 +966,7 @@ export const compactNow = async (sessionId: string): Promise<ManualCompactionOut
       const connection = connectionFor(settings, 'chat')
       const window = resolveWindow(settings.model, settings.contextWindowOverride, connection)
       const result = await compactSession(session, settings.apiKey ?? '', controller.signal, {
+        manual: true,
         envelope: {
           model: settings.model,
           apiMode: settings.apiMode,
@@ -955,32 +990,29 @@ export const compactNow = async (sessionId: string): Promise<ManualCompactionOut
       if (!getVisibleMessages(current).some((message) => message.id === result.upToMessageId)) {
         return 'cancelled'
       }
-      updateSession(sessionId, (latest) => ({
-        ...latest,
-        compaction: {
-          summary: result.summary,
-          upToMessageId: result.upToMessageId,
-          lastRoundId: result.lastRoundId,
-          createdAt: Date.now(),
-          savedTokens: result.savedTokens,
+      const compaction: SessionCompaction = {
+        summary: result.summary,
+        upToMessageId: result.upToMessageId,
+        lastRoundId: result.lastRoundId,
+        createdAt: Date.now(),
+        savedTokens: result.savedTokens,
+      }
+      const saved = await saveSession(
+        sessionId,
+        (latest) => {
+          const next = { ...latest, compaction }
+          delete next.sendFullHistoryOnce
+          return next
         },
-      }))
-      const saved = await persist(sessionId)
-      if (controller.signal.aborted || epoch !== historyEpoch || deletingSessions.has(sessionId)) {
+        controller.signal
+      )
+      if (epoch !== historyEpoch || deletingSessions.has(sessionId) ||
+          (!saved && controller.signal.aborted)) {
         return 'cancelled'
       }
       if (!saved) {
-        if (get().sessionSaveErrors[sessionId] === true) {
-          return 'failed'
-        }
-        // 保存任务被后续写入替换时，只要内存里仍是这次检查点，就由新的保存任务继续落盘。
-        const latest = getSession(sessionId)?.compaction
-        if (
-          latest?.upToMessageId !== result.upToMessageId ||
-          latest?.lastRoundId !== result.lastRoundId
-        ) {
-          return 'cancelled'
-        }
+        lastCompactionFailure.set(sessionId, 'compactFailedSave')
+        return 'failed'
       }
       return 'done'
     } catch (error) {
@@ -997,7 +1029,9 @@ export const compactNow = async (sessionId: string): Promise<ManualCompactionOut
       }
       lastCompactionFailure.set(
         sessionId,
-        compactionFailureKey(error instanceof CompactionError ? error.reason : undefined)
+        error instanceof CompactionError && isContextOverflowError(error.detail)
+          ? 'compactFailedOverflow'
+          : compactionFailureKey(error instanceof CompactionError ? error.reason : undefined)
       )
       return 'failed'
     } finally {
@@ -1162,10 +1196,8 @@ export const pinSessions = (ids: string[], pinned = true) => {
   const previous = new Map<string, { summary?: boolean; cached?: boolean }>()
   for (const id of targets) {
     const cached = Object.hasOwn(before.sessionCache, id) ? before.sessionCache[id] : undefined
-    previous.set(id, {
-      summary: before.sessions.find((session) => session.id === id)?.pinned,
-      cached: cached?.pinned,
-    })
+    const summary = before.sessions.find((session) => session.id === id)?.pinned
+    previous.set(id, { summary, cached: cached ? cached.pinned : summary })
   }
   set((state) => {
     const sessionCache = { ...state.sessionCache }
@@ -1660,6 +1692,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   const controller = new AbortController()
   const extended = initial.requestPreferences?.apiMode !== 'standard'
   const settings = useSettings.getState()
+  const fullHistoryOnce = getSession(sessionId)?.sendFullHistoryOnce === true
+  const autoCompaction = settings.autoCompactionEnabled && !fullHistoryOnce
   const connection = extended ? undefined : connectionFor(settings, 'chat')
   const apiKey = settings.apiKey ?? ''
   if (extended && !getSession(sessionId)?.title) {
@@ -1726,15 +1760,16 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           getContextRounds(prepared.history), compaction, envelope.policy, envelope, outgoingQuestion, latestReminder
         )
         logInfo('compaction', '自动压缩判定', evaluation)
-        if (evaluation.triggered && !settings.autoCompactionEnabled) {
-          logInfo('compaction', '自动压缩已关闭，跳过自动摘要', {
+        if (evaluation.triggered && !autoCompaction) {
+          logInfo('compaction', '本轮跳过自动摘要', {
+            fullHistoryOnce,
             sessionId,
             pressure: evaluation.pressure,
             threshold: evaluation.threshold,
           })
         }
         if (
-          settings.autoCompactionEnabled &&
+          autoCompaction &&
           evaluation.triggered &&
           !compactedForOverflow &&
           !loweredOutput
@@ -1794,6 +1829,14 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             ...(extended && envelope.search ? { tools: serverTools() } : {}),
             ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
           } as const
+        // 附件或检索失败不消耗机会。同一轮的重试仍使用上面的 autoCompaction 快照。
+        if (fullHistoryOnce && !controller.signal.aborted && getSession(sessionId)?.sendFullHistoryOnce) {
+          updateSession(sessionId, (current) => {
+            const next = { ...current }
+            delete next.sendFullHistoryOnce
+            return next
+          })
+        }
         const events = connection
           ? streamCompatibleChat(connection, body, controller.signal)
           : streamMessage(apiKey, body, controller.signal)
@@ -1888,7 +1931,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           }
           logInfo('compaction', '服务端上下文用量', measured)
         }
-        if (settings.autoCompactionEnabled && overflow && !receivedContent && !compactedForOverflow) {
+        if (autoCompaction && overflow && !receivedContent && !compactedForOverflow) {
           const session = getSession(sessionId)
           if (session !== undefined) {
             compactedForOverflow = true
