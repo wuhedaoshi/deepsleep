@@ -260,6 +260,60 @@ try {
   console.log(
     'PASS compaction confirm UI: preview, cancel, confirm once, persisted checkpoint, restore, auto-compaction switch'
   )
+
+  // 让最后一块和结束事件同帧到达，随后续写时逐次观察正文，不能短暂退回旧内容。
+  await page.evaluate(() => {
+    const original = window.fetch
+    window.fetch = async (url, init) => {
+      if (!String(url).includes('/anthropic/v1/messages')) return original(url, init)
+      return new Response(new ReadableStream({
+        start(controller) {
+          const emit = (event) => controller.enqueue(new TextEncoder().encode(
+            'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n'
+          ))
+          emit({ type: 'message_start', message: {} })
+          emit({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+          window.appendChunk = (text) => emit({
+            type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text },
+          })
+          window.finishChunks = (reason) => {
+            emit({ type: 'content_block_stop', index: 0 })
+            emit({ type: 'message_delta', delta: { stop_reason: reason } })
+            emit({ type: 'message_stop' })
+            controller.close()
+            delete window.appendChunk
+          }
+        },
+      }), { headers: { 'Content-Type': 'text/event-stream' } })
+    }
+  })
+  await page.locator('textarea').first().fill('stream-test')
+  await page.getByRole('button', { name: '发送', exact: true }).click()
+  await page.waitForFunction(() => !!window.appendChunk)
+  await page.evaluate(() => window.appendChunk('first-chunk'))
+  await page.getByText('first-chunk', { exact: true }).waitFor()
+  await page.evaluate(() => {
+    window.appendChunk(' final-chunk')
+    window.finishChunks('max_tokens')
+  })
+  const resume = page.getByRole('button', { name: '继续生成' })
+  await resume.waitFor()
+  await page.evaluate(() => {
+    window.lostText = false
+    new MutationObserver(() => {
+      if (!document.body.textContent.includes('final-chunk')) window.lostText = true
+    }).observe(document.body, { childList: true, characterData: true, subtree: true })
+  })
+  await resume.click()
+  await page.waitForFunction(() => !!window.appendChunk)
+  await page.evaluate(() => {
+    window.appendChunk(' resumed-chunk')
+    window.finishChunks('end_turn')
+  })
+  await page.getByText(/resumed-chunk/).first().waitFor()
+  assert.equal(await page.evaluate(() => window.lostText), false)
+  assert.deepEqual(errors, [])
+  console.log('PASS streaming continuation retains final text without a stale frame')
 } finally {
   await browser?.close()
   server.close()

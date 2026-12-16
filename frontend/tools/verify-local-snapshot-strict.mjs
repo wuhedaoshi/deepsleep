@@ -32,7 +32,7 @@ const db = await import('../src/services/chat/db.ts')
 const store = await import('../src/services/chat/store.ts')
 const backup = await import('../src/services/chat/backup.ts')
 const { savePrivateBackup } = await import('../src/services/chat/privateBackup.ts')
-const { exportArchiveTo } = await import('../src/services/chat/history/exportArchive.ts')
+const { exportArchive, exportArchiveTo } = await import('../src/services/chat/history/exportArchive.ts')
 
 const fileMeta = ({ id, name, content }) => ({
   id, serverId: null, name, size: content.length, isImage: false, mimeType: 'text/plain',
@@ -102,9 +102,14 @@ await check('中央目录缺一条正文时私有恢复拒绝且旧库不变，�
   assert.deepEqual(await savedIds(), ['previous'])
   assert.deepEqual(await db.loadSession('previous'), previous)
 
-  const result = await backup.importHistory(new Blob([archive]), { includeAttachments: true })
+  await assert.rejects(backup.importHistory(new Blob([archive]), {
+    includeAttachments: true, merge: false,
+  }), /backupUnsafeReplacement/)
+  assert.deepEqual(await savedIds(), ['previous'])
+  const result = await backup.importHistory(new Blob([archive]), { includeAttachments: true, merge: true })
   assert.equal(result.imported, 1)
-  assert.deepEqual(await savedIds(), ['first'])
+  assert.equal(result.skipped, 1)
+  assert.deepEqual(await savedIds(), ['first', 'previous'])
 })
 
 await check('损坏的会话 JSON：私有恢复拒绝，外部导入跳过坏会话', async () => {
@@ -122,9 +127,14 @@ await check('损坏的会话 JSON：私有恢复拒绝，外部导入跳过坏�
   })), true)
   assert.deepEqual(await savedIds(), ['previous'])
 
-  const result = await backup.importHistory(new Blob([bytes]), { includeAttachments: true })
+  await assert.rejects(backup.importHistory(new Blob([bytes]), {
+    includeAttachments: true, merge: false,
+  }), /backupUnsafeReplacement/)
+  assert.deepEqual(await savedIds(), ['previous'])
+  assert.equal(store.useChatStore.getState().importingHistory, false)
+  const result = await backup.importHistory(new Blob([bytes]), { includeAttachments: true, merge: true })
   assert.deepEqual({ imported: result.imported, skipped: result.skipped }, { imported: 1, skipped: 1 })
-  assert.deepEqual(await savedIds(), ['valid'])
+  assert.deepEqual(await savedIds(), ['previous', 'valid'])
 })
 
 await check('附件路径冲突的本地快照往返后两份原件内容都正确', async () => {
@@ -200,7 +210,7 @@ await check('没有映射但路径唯一的旧快照仍可严格恢复（索引�
   assert.equal(await (await db.loadFile('f_old')).text(), 'old')
 })
 
-await check('索引 message_count 与会话消息数不符时私有恢复拒绝', async () => {
+await check('索引声明的消息多于正文时，拒绝用缺损内容覆盖旧库', async () => {
   const chat = makeSession('mismatch')
   const bytes = zipV4({ sessions: [chat], index: [indexEntry(chat, 2)] })
   await seed([{ session: makeSession('previous') }])
@@ -208,9 +218,226 @@ await check('索引 message_count 与会话消息数不符时私有恢复拒绝'
     includeAttachments: true, localSnapshot: true,
   })), true)
   assert.deepEqual(await savedIds(), ['previous'])
-  const result = await backup.importHistory(new Blob([bytes]), { includeAttachments: true })
-  assert.equal(result.imported, 1)
-  assert.deepEqual(await savedIds(), ['mismatch'])
+  await assert.rejects(backup.importHistory(new Blob([bytes]), { includeAttachments: true, merge: false }))
+  assert.deepEqual(await savedIds(), ['previous'])
+})
+
+const pair = id => {
+  const chat = makeSession(id)
+  chat.messages[0].selectedChildId = 'reply'
+  chat.messages.push({
+    id: 'reply', parentId: 'question', createdAt: 2, role: 'assistant', status: 'done',
+    model: null, blocks: [{ type: 'text', text: 'answer' }],
+  })
+  return chat
+}
+const mixedArchive = async localSnapshot => unzipSync(new Uint8Array(await (await exportArchive({
+  sessions: (async function* () { yield pair('healthy'); yield pair('bad') })(),
+  file: async () => undefined,
+  localSnapshot,
+})).arrayBuffer()))
+const assertPartialImport = async (bytes, privateSnapshot = false) => {
+  const original = pair('previous')
+  await seed([{ session: original }])
+  if (privateSnapshot) {
+    archive = Buffer.from(bytes)
+    await assert.rejects(backup.restorePrivateBackup())
+    assert.deepEqual(await db.loadSession(original.id), original)
+  }
+  const blob = new Blob([bytes])
+  await assert.rejects(backup.importHistory(blob, { includeAttachments: true, merge: false }), /backupUnsafeReplacement/)
+  assert.deepEqual(await savedIds(), [original.id])
+  assert.deepEqual(await db.loadSession(original.id), original)
+  const result = await backup.importHistory(blob, { includeAttachments: true, merge: true })
+  assert.deepEqual([result.imported, result.skipped], [1, 1])
+  assert.deepEqual(await savedIds(), ['healthy', 'previous'])
+  assert.equal((await db.loadSession('healthy')).messages.length, 2)
+  assert.equal(store.useChatStore.getState().importingHistory, false)
+}
+const badKey = 'chat_sessions/bad.json'
+for (const localSnapshot of [false, true]) {
+  const format = localSnapshot ? 'v4' : 'v3'
+  await check(format + ' 正文短缺、ID 不符、CRC 错误和压缩数据损坏均禁止覆盖，仅合并完好会话', async () => {
+    const entries = await mixedArchive(localSnapshot)
+    const raw = JSON.parse(new TextDecoder().decode(entries[badKey]))
+    for (const bad of [{ ...raw, id: 'other' }, { ...raw, messages: [] }, { ...raw, messages: raw.messages.slice(0, 1) }]) {
+      await assertPartialImport(zipSync({ ...entries, [badKey]: strToU8(JSON.stringify(bad)) }), localSnapshot)
+    }
+    for (const level of [0, 6]) {
+      const bytes = Buffer.from(zipSync(entries, { level }))
+      const offset = bytes.indexOf(badKey) + badKey.length
+      assert.ok(offset > badKey.length)
+      if (level) bytes[offset] |= 6 // 无效的 deflate 块类型
+      else bytes[offset + 5] ^= 1 // 不重算 CRC
+      await assertPartialImport(bytes, localSnapshot)
+    }
+  })
+}
+await check('v4 断链、重复 ID、循环和无法显示的消息无法用于私有恢复或外部覆盖', async () => {
+  const entries = await mixedArchive(true)
+  for (const mutate of [
+    chat => { chat.rootMessageId = 'absent' },
+    chat => { chat.messages[1].parentId = 'absent' },
+    chat => { chat.messages[0].selectedChildId = 'absent' },
+    chat => { chat.messages[1].id = 'question' },
+    chat => { chat.messages[1].parentId = 'reply' },
+    chat => { chat.messages[0].files = null },
+    chat => { chat.messages[1].blocks = null },
+    chat => { chat.messages[1].blocks = [{ type: 'text', text: 42 }] },
+  ]) {
+    const bad = pair('bad')
+    mutate(bad)
+    await assertPartialImport(zipSync({ ...entries, [badKey]: strToU8(JSON.stringify(bad)) }), true)
+  }
+})
+
+await check('合并读取正文时发生 I/O 故障必须回滚，不能误计为单条会话损坏', async () => {
+  const bytes = Buffer.from(zipSync(await mixedArchive(false), { level: 0 }))
+  const offset = bytes.indexOf(badKey) + badKey.length
+  assert.ok(offset > badKey.length)
+  const blob = new Blob([bytes])
+  const source = {
+    size: blob.size,
+    slice(from, to) {
+      if (from === offset) {
+        return { async arrayBuffer() { throw new DOMException('io', 'NotReadableError') } }
+      }
+      return blob.slice(from, to)
+    },
+  }
+  await seed([{ session: pair('previous') }])
+  await assert.rejects(backup.importHistory(source, { merge: true, includeAttachments: true }), { name: 'NotReadableError' })
+  assert.deepEqual(await savedIds(), ['previous'])
+  assert.equal(store.useChatStore.getState().importingHistory, false)
+})
+
+await check('损坏的原图拒绝整库覆盖，合并保留正文和完好附件，再次合并可补齐原图', async () => {
+  for (const localSnapshot of [false, true]) {
+    const photo = pair('photo')
+    const image = Buffer.alloc(1024 * 1024 + 37, 19)
+    const originals = { good: Buffer.from('good'), corrupt: image }
+    photo.messages[0].files = Object.entries(originals).map(([id, value]) => ({
+      id, name: id + '.png', mimeType: 'image/png', isImage: true, size: value.length, serverId: null,
+    }))
+    const valid = await exportArchive({
+      sessions: (async function* () { yield photo })(),
+      file: async id => new Blob([originals[id]], { type: 'image/png' }),
+      localSnapshot,
+    })
+    const bytes = Buffer.from(await valid.arrayBuffer())
+    const start = bytes.indexOf(image)
+    assert.ok(start > 0)
+    bytes[start + image.length - 1] ^= 1
+    await seed([{ session: pair('previous') }])
+    const bad = new Blob([bytes])
+    await assert.rejects(backup.importHistory(bad, { includeAttachments: true, merge: false }), /backupCorruptFiles/)
+    assert.deepEqual(await savedIds(), ['previous'])
+    assert.equal(await db.loadFile('good'), undefined)
+    const merged = await backup.importHistory(bad, { includeAttachments: true, merge: true })
+    assert.deepEqual([merged.imported, merged.files, merged.corruptFiles], [1, 1, 1])
+    assert.deepEqual(await savedIds(), ['photo', 'previous'])
+    assert.equal((await db.loadSession('photo')).messages.length, 2)
+    assert.equal(await (await db.loadFile('good')).text(), 'good')
+    assert.equal(await db.loadFile('corrupt'), undefined)
+    const repaired = await backup.importHistory(valid, { includeAttachments: true, merge: true })
+    assert.deepEqual([repaired.imported, repaired.skipped, repaired.files, repaired.corruptFiles], [0, 1, 1, 0])
+    assert.ok(Buffer.from(await (await db.loadFile('corrupt')).arrayBuffer()).equals(image))
+  }
+})
+
+await check('系统选择器文件只做分段读取，绝不将依赖原路径的切片直接交给数据库', async () => {
+  const original = Buffer.alloc(2 * 1024 * 1024 + 97, 7)
+  const photos = pair('camera')
+  photos.messages[0].files = [{
+    id: 'camera-png', name: 'camera.png', mimeType: 'image/png', isImage: true,
+    serverId: null, size: original.length,
+  }]
+  const valid = await exportArchive({
+    sessions: (async function* () {
+      yield photos
+      for (let i = 0; i < 80; i++) yield pair('nearby-' + i)
+    })(),
+    file: async () => new Blob([original]),
+  })
+  let reads = 0
+  let largest = 0
+  class PickerFile extends File {
+    slice(start, end) {
+      const range = super.slice(start, end)
+      reads++
+      largest = Math.max(largest, range.size)
+      return {
+        arrayBuffer: () => range.arrayBuffer(),
+        slice() { throw new DOMException('Unusable picker slice', 'DataError') },
+      }
+    }
+  }
+  const selected = new PickerFile([valid], 'picked.zip')
+  await seed([{ session: pair('previous') }])
+  const result = await backup.importHistory(selected, { merge: true, includeAttachments: true })
+  assert.deepEqual([result.imported, result.files, result.corruptFiles], [81, 1, 0])
+  assert.ok(reads < 20, 'nearby sessions must share file reads: ' + reads)
+  assert.ok(largest <= 1024 * 1024)
+  assert.ok(Buffer.from(await (await db.loadFile('camera-png')).arrayBuffer()).equals(original))
+  const broken = new File([valid], 'short.zip')
+  broken.slice = (start, end) => File.prototype.slice.call(broken, start, end - 1)
+  await assert.rejects(backup.importHistory(broken, { merge: false, includeAttachments: true }))
+  assert.equal((await savedIds()).length, 82)
+})
+
+await check('新版映射承诺的原件缺失或映射损坏时阻止覆盖，合并可读正文，旧包仍兼容', async () => {
+  const meta = fileMeta({ id: 'orig', name: 'photo.txt', content: 'hello' })
+  const chat = makeSession('photo', [meta])
+  const mapName = 'local_attachments.json'
+  const path = 'chat_sessions/photo_files/orig_photo.txt'
+  const files = unzipSync(zipV4({ sessions: [chat] }))
+  const map = strToU8(JSON.stringify({ 'photo/orig': path }))
+  const entry = { [path]: strToU8('hello') }
+  const stored = (extras) => Buffer.from(zipSync({ ...files, ...extras }, { level: 0 }))
+  const valid = stored({ ...entry, [mapName]: map })
+  const badCrc = Buffer.from(valid)
+  const offset = valid.indexOf(map)
+  assert.ok(offset > 0)
+  badCrc[offset + 5] ^= 1
+  for (const bytes of [
+    badCrc,
+    stored({ [mapName]: map }),
+    stored({ ...entry, [mapName]: strToU8('{') }),
+    stored({ ...entry, [mapName]: strToU8('{"photo/orig":"chat_sessions/wrong_files/orig_photo.txt"}') }),
+  ]) {
+    await seed([{ session: pair('previous') }])
+    const bad = new Blob([bytes])
+    await assert.rejects(backup.importHistory(bad, { merge: false, includeAttachments: true }), /backupCorruptFiles/)
+    assert.deepEqual(await savedIds(), ['previous'])
+    const merged = await backup.importHistory(bad, { merge: true, includeAttachments: true })
+    assert.deepEqual([merged.imported, merged.files, merged.corruptFiles], [1, 0, 1])
+    assert.equal(await db.loadFile('orig'), undefined)
+    assert.deepEqual(await savedIds(), ['photo', 'previous'])
+    assert.equal((await db.loadSession('photo')).messages[0].content, 'hello')
+  }
+  for (const extras of [{}, { [mapName]: strToU8('{}') }, entry]) {
+    const result = await backup.importHistory(new Blob([stored(extras)]), { merge: false, includeAttachments: true })
+    assert.equal(result.corruptFiles, 0)
+    assert.equal(result.files, extras === entry ? 1 : 0)
+  }
+  const blob = new Blob([valid])
+  for (const short of [true, false]) {
+    for (const merge of [false, true]) {
+      await seed([{ session: pair('previous') }])
+      const source = {
+        size: blob.size,
+        slice(from, to) {
+          if (from !== offset) return blob.slice(from, to)
+          if (short) return blob.slice(from, to - 1)
+          return { async arrayBuffer() { throw new DOMException('io', 'NotReadableError') } }
+        },
+      }
+      await assert.rejects(backup.importHistory(source, { merge, includeAttachments: true }),
+        short ? /truncated/ : { name: 'NotReadableError' })
+      assert.deepEqual(await savedIds(), ['previous'])
+      assert.equal(store.useChatStore.getState().importingHistory, false)
+    }
+  }
 })
 
 await check('索引缺失、条目非法或重复时私有恢复拒绝，旧库保留', async () => {
@@ -258,6 +485,149 @@ await check('新快照中本就没有原件的声明附件仍可严格恢复（�
   const saved = await db.loadSession('metadata-only')
   assert.equal(saved?.messages[0].files[0].id, 'missing-original')
   assert.equal(await db.loadFile('missing-original'), undefined)
+})
+
+await check('首次失败正等待重试时，合并、覆盖及私有恢复都保留未写入的更改', async () => {
+  const older = makeSession('older')
+  await snapshot([older])
+  for (const merge of [false, true]) {
+    for (const privateBackup of [false, true]) {
+      const current = makeSession('current')
+      await seed([{ session: current }])
+      store.useChatStore.setState({ sessionCache: { current } })
+      const put = IDBObjectStore.prototype.put
+      const setTimer = globalThis.setTimeout
+      let interrupted = false, releaseRetry
+      IDBObjectStore.prototype.put = function(value, ...args) {
+        if (!interrupted && this.name === 'sessions' && value.title === 'unsaved') {
+          interrupted = true
+          throw new DOMException('test', 'AbortError')
+        }
+        return put.call(this, value, ...args)
+      }
+      globalThis.setTimeout = (fn, ms, ...args) => {
+        if (interrupted && ms === 200 && !releaseRetry) {
+          releaseRetry = fn
+          return 0
+        }
+        return setTimer(fn, ms, ...args)
+      }
+      try {
+        store.renameSession(current.id, 'unsaved')
+        for (let i = 0; !releaseRetry && i < 100; i++) await new Promise(r => setTimer(r, 5))
+        assert.ok(releaseRetry)
+        assert.deepEqual(store.useChatStore.getState().sessionSaveErrors, {})
+        assert.equal((await db.loadSession(current.id)).title, 'current')
+        await assert.rejects(privateBackup
+          ? backup.restorePrivateBackup(undefined, false, merge)
+          : backup.importHistory(new Blob([archive]), { includeAttachments: true, merge }), /UNSAVED_CHATS/)
+        assert.equal(store.useChatStore.getState().importingHistory, false)
+        assert.equal(store.useChatStore.getState().sessionCache.current.title, 'unsaved')
+      } finally {
+        globalThis.setTimeout = setTimer
+        IDBObjectStore.prototype.put = put
+        releaseRetry?.()
+      }
+      for (let i = 0; i < 100 && (await db.loadSession(current.id))?.title !== 'unsaved'; i++) {
+        await new Promise(r => setTimer(r, 5))
+      }
+      assert.equal((await db.loadSession(current.id)).title, 'unsaved')
+      assert.deepEqual(await savedIds(), ['current'])
+    }
+  }
+})
+
+await check('回复尚在生成时，两种导入都不会中止正在生成的对话', async () => {
+  await seed([{ session: makeSession('current') }])
+  const controller = new AbortController()
+  store.useChatStore.setState({ streaming: { current: controller } })
+  const older = new Blob([zipV4({ sessions: [makeSession('older')] })])
+  try {
+    for (const merge of [false, true]) {
+      await assert.rejects(backup.importHistory(older, { includeAttachments: true, merge }), /HISTORY_BUSY/)
+      assert.equal(controller.signal.aborted, false)
+      assert.equal(store.useChatStore.getState().importingHistory, false)
+      assert.deepEqual(await savedIds(), ['current'])
+    }
+  } finally {
+    store.useChatStore.setState({ streaming: {} })
+  }
+})
+
+await check('覆盖确认后排队和首读期间禁止分叉、发送及并发清空，结束后解锁', async () => {
+  const old = makeSession('before-import')
+  await seed([{ session: old }])
+  store.useChatStore.setState({ activeId: old.id, sessionCache: { [old.id]: old } })
+  const { setDraftText, getDraft } = await import('../src/services/chat/drafts.ts')
+  setDraftText(null, 'pending-draft')
+  let start, release
+  const started = new Promise(resolve => { start = resolve })
+  const gate = new Promise(resolve => { release = resolve })
+  const blob = new Blob([zipV4({ sessions: [makeSession('after-import')] })])
+  const slow = {
+    size: blob.size,
+    slice(from, to) {
+      return { async arrayBuffer() {
+        start()
+        await gate
+        return blob.slice(from, to).arrayBuffer()
+      } }
+    },
+  }
+  const operation = backup.importHistory(slow, { includeAttachments: true, merge: false })
+  try {
+    assert.equal(store.useChatStore.getState().importingHistory, true)
+    assert.equal(store.forkSession(old.id, 'question'), null)
+    await started
+    assert.equal(store.sendMessage(null), false)
+    assert.equal(getDraft(null).text, 'pending-draft')
+    assert.equal(store.forkSession(old.id, 'question'), null)
+    assert.equal(await store.removeSession(old.id), false)
+    await assert.rejects(backup.clearHistory(), /already in progress/)
+    store.renameSession(old.id, 'unexpected')
+    assert.equal((await db.loadSession(old.id)).title, old.title)
+  } finally {
+    release()
+  }
+  assert.equal((await operation).imported, 1)
+  assert.deepEqual(await savedIds(), ['after-import'])
+  assert.equal(store.useChatStore.getState().importingHistory, false)
+  const invalid = backup.importHistory(new Blob(['broken']), { includeAttachments: true, merge: false })
+  assert.equal(store.useChatStore.getState().importingHistory, true)
+  await assert.rejects(invalid)
+  assert.equal(store.useChatStore.getState().importingHistory, false)
+  assert.deepEqual(await savedIds(), ['after-import'])
+})
+
+await check('私有恢复在校验前上锁，校验失败时保留旧库并恢复交互', async () => {
+  const old = makeSession('before-restore')
+  await seed([{ session: old }])
+  await snapshot([makeSession('to-restore')])
+  const original = globalThis.__deepsleepNative.readPrivateBackup
+  let reads = 0
+  globalThis.__deepsleepNative.readPrivateBackup = (...args) => {
+    reads++
+    assert.equal(store.useChatStore.getState().importingHistory, true)
+    return original(...args)
+  }
+  try {
+    const valid = Buffer.from(archive)
+    const offset = archive.lastIndexOf('chat_sessions/to-restore.json')
+    assert.ok(offset > 0)
+    archive[offset] ^= 1
+    const task = backup.restorePrivateBackup()
+    assert.equal(store.useChatStore.getState().importingHistory, true)
+    await assert.rejects(task)
+    assert.equal(store.useChatStore.getState().importingHistory, false)
+    assert.deepEqual(await savedIds(), [old.id])
+    archive = valid
+    assert.equal((await backup.restorePrivateBackup()).imported, 1)
+    assert.ok(reads > 1)
+    assert.equal(store.useChatStore.getState().importingHistory, false)
+    assert.deepEqual(await savedIds(), ['to-restore'])
+  } finally {
+    globalThis.__deepsleepNative.readPrivateBackup = original
+  }
 })
 
 console.log('共 ' + total + ' 项，通过 ' + (total - failed) + ' 项，失败 ' + failed + ' 项')

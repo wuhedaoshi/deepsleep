@@ -266,6 +266,41 @@ await check('等待写盘重试时停止压缩，不再写入候选摘要', asyn
   assert.equal(await checkpoint(id), undefined)
 })
 
+await check('摘要事务提交前停止，磁盘与内存均保留原上下文', async () => {
+  const id = 'cancel-transaction'
+  await seed(long(id))
+  const put = IDBObjectStore.prototype.put
+  try {
+    IDBObjectStore.prototype.put = function (value, ...args) {
+      const request = put.call(this, value, ...args)
+      if (this.name === 'sessions' && value.id === id && value.compaction) store.stopCompaction(id)
+      return request
+    }
+    assert.equal(await store.compactNow(id), 'cancelled')
+  } finally {
+    IDBObjectStore.prototype.put = put
+  }
+  assert.equal(shown(id).compaction, undefined)
+  assert.equal(await checkpoint(id), undefined)
+})
+
+await check('等待首个回复期间，已消费的完整历史标记不再留在磁盘', async () => {
+  const id = 'persist-before-reply'
+  await seed(long(id))
+  assert.equal(await store.compactNow(id), 'done')
+  assert.ok(await store.clearCompaction(id))
+  let release
+  globalThis.fetch = () => new Promise((resolve) => { release = resolve })
+  send(id)
+  await waitFor(() => !!release)
+  try {
+    assert.equal((await db.loadSession(id)).sendFullHistoryOnce, undefined)
+  } finally {
+    release(response())
+    await waitFor(() => !state().streaming[id])
+  }
+})
+
 await check('清除摘要失败时保留已有摘要', async () => {
   const id = 'clear-error'
   await seed(long(id))

@@ -35,12 +35,14 @@ cd android
 > `DEEPSLEEP_GRADLE=/path/to/gradle ./build-apk.sh`（脚本优先用环境变量，其次 wrapper）。
 
 改了导入导出或压缩逻辑，额外跑仓库里现成的断言脚本（它们用 `fake-indexeddb` 起真库、
-用本地 mock 顶替模型接口）：
+用离线模拟响应验证自动压缩和手动确认）。第一条需要一份包含附件原件的测试 ZIP。
 
 ```bash
 cd frontend
 node --experimental-transform-types --import ./tools/run-ts.mjs tools/idb-probe.mjs <归档.zip>
-node --experimental-transform-types --import ./tools/run-ts.mjs tools/compaction-e2e.mjs
+node --experimental-transform-types --import ./tools/run-ts.mjs tools/compaction-e2e.mjs --offline
+node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-local-snapshot-strict.mjs
+node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-history-integrity.mjs
 ```
 
 ## 代码约定

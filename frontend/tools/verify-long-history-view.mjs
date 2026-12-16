@@ -66,13 +66,57 @@ try {
   await page.goto(origin)
   await page.getByRole('button', { name: 'Settings', exact: true }).click()
   await page.getByRole('tab', { name: 'Data', exact: true }).click()
+  await page.setViewportSize({ width: 640, height: 351 })
   await page.locator('input[type=file][accept*=".zip"]').setInputFiles({
     name: 'long-fixture.zip',
     mimeType: 'application/zip',
     buffer: Buffer.from(archive),
   })
+  assert(await page.getByRole('checkbox', { name: 'Merge and keep local chats' }).isChecked())
+  for (const height of [351, 215, 360]) {
+    await page.setViewportSize({ width: 640, height })
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
+    const dialog = page.getByRole('dialog', { name: 'Import chat history?' })
+    assert(await dialog.evaluate(node => {
+      const main = node.children[1]
+      const visible = item => {
+        const rect = item.getBoundingClientRect()
+        return rect.top >= 0 && rect.bottom <= window.innerHeight
+      }
+      return node.scrollTop === 0 && visible(node.firstElementChild) && visible(node.lastElementChild) &&
+        main.querySelector('input').getBoundingClientRect().bottom <= main.getBoundingClientRect().bottom
+    }), 'import title and actions must remain visible at 640x' + height)
+  }
+  await page.setViewportSize({ width: 1100, height: 850 })
+  console.log('PASS short landscape import confirmation keeps title, merge and actions visible')
+  await page.evaluate(() => {
+    const slice = File.prototype.slice
+    File.prototype.slice = function (...args) {
+      const result = slice.apply(this, args)
+      if (this.name === 'long-fixture.zip') {
+        File.prototype.slice = slice
+        result.arrayBuffer = async () => {
+          await new Promise((release) => { window.resumeArchive = release })
+          return Blob.prototype.arrayBuffer.call(result)
+        }
+      }
+      return result
+    }
+  })
   await page.getByRole('button', { name: 'Import', exact: true }).click()
+  await page.waitForFunction(() => !!window.resumeArchive, null, { timeout: 5000 })
+  const back = () => page.evaluate(() => document.dispatchEvent(
+    new Event('deepsleep-back', { bubbles: true, cancelable: true })
+  ))
+  assert.equal(await back(), false)
+  await page.getByText('Please wait for the chat history operation to finish.').waitFor()
+  await page.getByRole('tab', { name: 'General', exact: true }).click()
+  await page.keyboard.press('Escape')
+  await page.getByRole('tab', { name: 'Data', exact: true }).click()
+  assert.equal(await back(), false)
+  await page.evaluate(() => window.resumeArchive())
   await page.getByText('Imported 1 chat', { exact: true }).waitFor()
+  console.log('PASS delayed ZIP read keeps Settings open across Android Back, Escape and tab changes')
   await page.getByRole('button', { name: 'Close', exact: true }).click()
   await page.getByText(title, { exact: true }).click()
 

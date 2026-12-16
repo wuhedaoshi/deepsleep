@@ -51,11 +51,17 @@ jobs:
         working-directory: frontend
         run: |
           node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-compaction.mjs
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/compaction-e2e.mjs --offline
           node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-context-safety.mjs
           node --experimental-transform-types --import ./tools/run-ts.mjs tools/envelope-check.mjs
           node --experimental-transform-types --import ./tools/run-ts.mjs tools/api-timeout.mjs
           node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-search-db.mjs
           node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-storage-reliability.mjs
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/log-summary.mjs
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-history-integrity.mjs
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-markdown-stream.mjs
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/unsupported-image-e2e.mjs --offline
+          node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-rolling-recovery.mjs
           node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-native-backup-migration.mjs
           node --experimental-transform-types --import ./tools/run-ts.mjs tools/verify-local-snapshot-strict.mjs
 

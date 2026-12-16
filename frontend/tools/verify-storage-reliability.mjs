@@ -104,3 +104,84 @@ raw.close()
 assert.deepEqual((await db.loadSessionSummaries()).map(s=>s.id), ['recoverable'])
 assert.equal(await (await db.loadFile('survivor')).text(), 'saved')
 console.log('PASS recovering an empty summary index preserves sessions and files')
+
+const { clearLog, formatLog, logInfo, logError } = await import('../src/services/log.ts')
+const previousBridge = window.__deepsleepNative
+try {
+  window.__deepsleepNative = { appendLog() { throw new Error('bridge detached') } }
+  logInfo('upload', 'accepted', { names: ['private-file'], nested: { apiKey: 'private-key' }, size: 42 })
+  logError('test', 'failed', new Error('private-message'))
+  logInfo('test', 'Bearer private-token\nhttps://example.invalid/private-path?x=1')
+  assert.doesNotMatch(formatLog(), /private-(file|key|message|token|path)/)
+  assert.match(formatLog(), /"size":42/)
+  for (let i = 0; i < 801; i++) logInfo('test', 'overflow')
+  assert.match(formatLog(), /缺口/)
+  clearLog()
+  assert.equal(formatLog(), '')
+} finally {
+  window.__deepsleepNative = previousBridge
+}
+console.log('PASS log privacy, bridge failure isolation and buffer reset')
+
+await db.putHistorySession({ ...session('recoverable'), title: 'older' }, [
+  { id: 'survivor', blob: new Blob(['older']) }, { id: 'missing', blob: new Blob(['restored']) },
+])
+await db.putHistorySession(session('extra'), [])
+const merged = await db.commitStaging(true)
+assert.equal(merged.length, 2)
+assert.equal((await db.loadSession('recoverable')).title, 'recoverable')
+assert.equal(await (await db.loadFile('survivor')).text(), 'saved')
+assert.equal(await (await db.loadFile('missing')).text(), 'restored')
+await db.putHistorySession(session('broken', [{role: 'user'}]), [{ id: 'bad', blob: new Blob(['bad']) }])
+await assert.rejects(db.commitStaging(true))
+assert.equal(await db.loadFile('bad'), undefined)
+assert.equal((await db.loadSessionSummaries()).length, 2)
+await db.clearStaging()
+console.log('PASS merge restores missing data, keeps newer local chat and files, rolls back on failure')
+
+const { exportRescue, importHistory } = await import('../src/services/chat/backup.ts')
+const { openHistoryArchive } = await import('../src/services/chat/history/archive.ts')
+const emergency = {
+  ...session('recoverable', [
+    { id: 'question', role: 'user', content: 'in memory only', files: [], createdAt: 1, parentId: null, selectedChildId: 'reply' },
+    { id: 'reply', role: 'assistant', createdAt: 2, parentId: 'question', status: 'done', blocks: [{type:'text',text:'answer'}] },
+  ]),
+  rootMessageId: 'question',
+  compaction: { summary:'summary', upToMessageId:'reply', lastRoundId:'reply', createdAt:3, savedTokens:9 },
+  sendFullHistoryOnce: true,
+}
+store.useChatStore.setState({
+  sessionCache: { recoverable: emergency },
+  sessionSaveErrors: { recoverable: true },
+  sessions: await db.loadSessionSummaries(),
+})
+let captured
+const originalUrl = URL.createObjectURL
+const originalOpen = indexedDB.open
+const transaction = IDBDatabase.prototype.transaction
+const originalTimeout = globalThis.setTimeout
+try {
+  globalThis.document.createElement = () => ({ click() {} })
+  URL.createObjectURL = (blob) => { captured = blob; return 'blob:emergency' }
+  indexedDB.open = IDBDatabase.prototype.transaction = () => { throw new Error('Database unavailable') }
+  globalThis.setTimeout = (fn, ms, ...args) => originalTimeout(fn, ms, ...args).unref()
+  await exportRescue()
+} finally {
+  URL.createObjectURL = originalUrl
+  indexedDB.open = originalOpen
+  IDBDatabase.prototype.transaction = transaction
+  globalThis.setTimeout = originalTimeout
+}
+const archive = await openHistoryArchive(captured)
+assert.equal(archive.refs.length, 1)
+const recovered = await archive.sessionOf(archive.refs[0])
+assert.notEqual(recovered.id, emergency.id)
+assert.equal(recovered.messages[0].content, 'in memory only')
+await assert.rejects(importHistory(captured, { merge: true, includeAttachments: true }), /UNSAVED_CHATS/)
+store.useChatStore.setState({ sessionSaveErrors: {} })
+assert.equal((await importHistory(captured, { merge: true, includeAttachments: true })).imported, 1)
+assert.equal((await db.loadSession('recoverable')).title, 'recoverable')
+assert.equal((await db.loadSession(recovered.id)).messages[0].content, 'in memory only')
+assert.deepEqual((await db.loadSession(recovered.id)).compaction, emergency.compaction)
+assert.equal((await db.loadSession(recovered.id)).sendFullHistoryOnce, true)
+console.log('PASS emergency ZIP bypasses storage and reimports without replacing local messages')

@@ -4,8 +4,8 @@
 // 再发一条 → mock 第一次回 400 unsupported image → 客户端应当把可疑图片的
 // serverId 清掉并重试，重试请求里不再有 image 块，最终回复状态是 done。
 //
-// 用法（frontend 下，先按 MOCK_FAIL_UNSUPPORTED_IMAGE=1 启动 mock）：
-//   node --experimental-transform-types --import ./tools/run-ts.mjs tools/unsupported-image-e2e.mjs
+//   node --experimental-transform-types --import ./tools/run-ts.mjs tools/unsupported-image-e2e.mjs --offline
+// 不带 --offline 时保留原来的外部 mock 流程，需先按 MOCK_FAIL_UNSUPPORTED_IMAGE=1 启动 mock。
 globalThis.__API_ORIGIN__ = 'http://127.0.0.1:8099'
 const memoryStore = new Map()
 globalThis.localStorage = {
@@ -21,6 +21,33 @@ globalThis.window = globalThis
 
 import 'fake-indexeddb/auto'
 import { readFileSync } from 'node:fs'
+
+const offline = process.argv.includes('--offline')
+const localRequests = []
+if (offline) {
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).includes('/anthropic/v1/messages')) throw new Error('Unexpected offline request')
+    const { messages } = JSON.parse(init.body)
+    const imageBlocks = messages.flatMap((m) => m.content).filter((b) => b?.type === 'image').length
+    localRequests.push({ kind: imageBlocks ? 'unsupported-image' : 'done', imageBlocks })
+    if (imageBlocks) {
+      return Response.json({
+        type: 'error', error: { type: 'invalid_request_error', message: 'You have uploaded an unsupported image' },
+      }, { status: 400 })
+    }
+    const events = [
+      { type: 'message_start', message: {} },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'offline-answer' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
+      { type: 'message_stop' },
+    ]
+    return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''), {
+      headers: { 'Content-Type': 'text/event-stream' },
+    })
+  }
+}
 
 const db = await import('../src/services/chat/db.ts')
 const { initChat, sendMessage, useChatStore } = await import('../src/services/chat/store.ts')
@@ -65,7 +92,7 @@ setDraftText(sessionId, '第二轮')
 sendMessage(sessionId)
 await waitIdle(sessionId)
 
-const records = readFileSync(process.env.MOCK_LOG ?? 'requests.jsonl', 'utf8')
+const records = offline ? localRequests : readFileSync(process.env.MOCK_LOG ?? 'requests.jsonl', 'utf8')
   .trim()
   .split('\n')
   .map((line) => JSON.parse(line))
@@ -79,7 +106,10 @@ const checks = [
   ['重试请求里没有 image 块', records[2]?.imageBlocks === 0],
   ['可疑图片的 serverId 已清空', attachment?.serverId === null],
   ['最终回复是 done（不是 error）', lastReply?.status === 'done'],
-  ['本地原件仍保留在消息里', attachment !== undefined],
+  ['原有图片的附件信息仍保留在消息里', attachment?.id === 'file-webp'],
+  ['图片后的问题和回复已落盘', after.messages.length === 4 &&
+    after.messages[2].content === '第二轮' &&
+    (!offline || lastReply.blocks.some((block) => block.text === 'offline-answer'))],
 ]
 for (const [name, ok] of checks) {
   console.log(`${ok ? 'OK  ' : 'FAIL'} ${name}`)
