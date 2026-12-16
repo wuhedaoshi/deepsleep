@@ -1,6 +1,6 @@
 import { useTranslate } from '../../i18n/index.js'
 import { requestCompaction, useChatStore } from '../../services/chat/store.js'
-import { getVisibleMessages } from '../../services/chat/branches.js'
+import { getStreamBase, getVisibleMessages } from '../../services/chat/branches.js'
 import {
   evaluateRequestContext,
   outputCapFor,
@@ -35,9 +35,10 @@ export const ContextMeter = ({ sessionId }: { sessionId: string | null }) => {
     settings
   const external = connectionFor(settings, 'chat')
   const draft = useDrafts((state) => state.drafts.get(sessionId)?.text ?? '')
-  const session = useChatStore((state) =>
-    sessionId === null ? undefined : state.sessionCache[sessionId]
-  )
+  const session = useChatStore((state) => {
+    const current = sessionId === null ? undefined : state.sessionCache[sessionId]
+    return current && getStreamBase(current)
+  })
   // 压缩中禁用，避免连点重复触发（store 内部也有互斥，这里只是别让按钮看起来还能按）
   const busy = useChatStore((state) =>
     sessionId === null ? false : state.compacting[sessionId] === true

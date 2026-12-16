@@ -558,24 +558,97 @@ const officialSession = (
 
 }
 
-/** 本地格式：会话 JSON 就是本地结构，只做最低限度的形状校验。 */
-const localSession = (raw: unknown): Session => {
-  const json = needObject(raw)
-  const messages = list(json.messages).map((value) => {
+/** 手动导入的本地 ZIP 也可能来自外部。只保留结构正确且锚点存在的检查点。 */
+const localCompaction = (raw: unknown, messages: Message[]): Session['compaction'] => {
+  const value = object(raw)
+  if (!value || typeof value.summary !== 'string' || !value.summary.trim() ||
+      typeof value.upToMessageId !== 'string' ||
+      !messages.some((m) => m.role === 'assistant' && m.id === value.upToMessageId) ||
+      typeof value.createdAt !== 'number' || !Number.isSafeInteger(value.createdAt) || value.createdAt < 0 ||
+      typeof value.savedTokens !== 'number' || !Number.isFinite(value.savedTokens) || value.savedTokens < 0) {
+    return undefined
+  }
+  return {
+    summary: value.summary,
+    upToMessageId: value.upToMessageId,
+    createdAt: value.createdAt,
+    savedTokens: value.savedTokens,
+    ...(typeof value.lastRoundId === 'string' ? { lastRoundId: value.lastRoundId } : {}),
+  }
+}
+
+/** 旧版可省略分支指针。已写出的指针必须指向同一会话内的消息，且不能构成环。 */
+const localMessages = (json: Json): Message[] => {
+  if (!Array.isArray(json.messages)) {
+    return fail()
+  }
+  const byId = new Map<string, Message>()
+  const messages = json.messages.map((value) => {
     const message = needObject(value)
-    const role = optionalText(message.role)
-    if (role !== 'user' && role !== 'assistant') {
+    const id = text(message.id)
+    if (!id || byId.has(id)) {
       return fail()
     }
-    return message as unknown as Message
+    if (message.role === 'user') {
+      if (typeof message.content !== 'string' || !Array.isArray(message.files) ||
+          message.files.some((file) => typeof file?.id !== 'string' || !file.id || typeof file.name !== 'string')) {
+        return fail()
+      }
+    } else if (message.role === 'assistant') {
+      if (!Array.isArray(message.blocks) || message.blocks.some((block) =>
+        typeof block?.type !== 'string' ||
+        (block.type === 'text' && typeof block.text !== 'string') ||
+        (block.type === 'thinking' && typeof block.thinking !== 'string'))) {
+        return fail()
+      }
+    } else {
+      return fail()
+    }
+    const item = message as unknown as Message
+    byId.set(id, item)
+    return item
   })
+  if (json.rootMessageId != null) {
+    const root = byId.get(text(json.rootMessageId))
+    if (!root || root.parentId != null) {
+      return fail()
+    }
+  }
+  for (const key of ['parentId', 'selectedChildId'] as const) {
+    const visited = new Map<string, string>()
+    for (const message of messages) {
+      let current = message
+      while (!visited.has(current.id)) {
+        visited.set(current.id, message.id)
+        const id = current[key]
+        if (id == null) {
+          break
+        }
+        const next = byId.get(id)
+        if (!next || visited.get(id) === message.id ||
+            (key === 'selectedChildId' && next.parentId !== undefined && next.parentId !== current.id)) {
+          return fail()
+        }
+        current = next
+      }
+    }
+  }
+  return messages
+}
+
+const localSession = (raw: unknown): Session => {
+  const json = needObject(raw)
+  const messages = localMessages(json)
   const root = json.rootMessageId
+  const compaction = localCompaction(json.compaction, messages)
   return {
     id: text(json.id),
     title: optionalText(json.title) ?? '',
     createdAt: count(json.createdAt),
     updatedAt: count(json.updatedAt),
     messages,
+    ...(compaction ? { compaction } : {}),
+    ...(json.sendFullHistoryOnce === true ? { sendFullHistoryOnce: true } : {}),
     ...(root === undefined || root === null ? {} : { rootMessageId: String(root) }),
   }
 }

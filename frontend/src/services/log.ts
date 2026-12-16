@@ -41,11 +41,14 @@ const MAX_MESSAGE = 1200
 export const redact = (text: string): string =>
   text
     // API Key（sk- 开头）与任何 Authorization 值
-    .replace(/sk-[A-Za-z0-9_-]{8,}/g, 'sk-***')
-    .replace(/(Bearer\s+)[A-Za-z0-9._-]{8,}/gi, '$1***')
+    .replace(/sk-[A-Za-z0-9_-]{8,}/gi, 'sk-***')
+    .replace(/(Bearer\s+)[^\s"',;]+/gi, '$1***')
+    .replace(/(\b(?:x-api-key|api[_-]?key|access[_-]?token|password|authorization)["']?\s*[:=]\s*["']?)(?:Basic\s+|Bearer\s+)?[^\s"',;&}]+/gi, '$1***')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '<url>')
+    .replace(/[\r\n]+/g, ' ')
     // 长 base64 / data URI（图片、归档片段）
     .replace(/data:([\w/+.-]+);base64,[A-Za-z0-9+/=]{40,}/g, 'data:$1;base64,***')
-    // 16 位以上的连续 base64 串（多半是二进制片段）
+    // 80 位以上的连续 base64 串（多半是二进制片段）
     .replace(/[A-Za-z0-9+/]{80,}={0,2}/g, '***')
     // 本机绝对路径里的用户名与中文目录
     .replace(/\/data\/user\/\d+\/[\w./-]+/g, '/data/user/<uid>/…')
@@ -61,13 +64,17 @@ const formatValue = (value: unknown): string => {
     return value
   }
   if (value instanceof Error) {
-    return `${value.name}: ${value.message}`
+    return errorSummary(value)
   }
   try {
-    // 只展开一层，避免循环引用与超大对象
-    return JSON.stringify(value)
+    return JSON.stringify(value, (key, item) => {
+      if (/^(?:name|names|uploadName|fileName|password|api[_-]?key|authorization|access[_-]?token)$/i.test(key)) {
+        return undefined
+      }
+      return item instanceof Error ? errorSummary(item) : item
+    }) ?? ''
   } catch {
-    return String(value)
+    return '[unserializable]'
   }
 }
 
@@ -88,14 +95,16 @@ const push = (level: LogLevel, scope: string, message: string, detail?: unknown)
     dropped += removed
   }
   // 原生侧同时落盘：Android 上写到 Android/data/<pkg>/files/logs，用户能自己翻
-  const bridge = (window as { __deepsleepNative?: { appendLog?: (line: string) => void } })
-    .__deepsleepNative
-  if (bridge?.appendLog) {
+  try {
+    const bridge = (window as { __deepsleepNative?: { appendLog?: (line: string) => void } })
+      .__deepsleepNative
     // 原生落盘也带序号，导出后前端段与原生段能按 #seq 对齐
-    bridge.appendLog(
+    bridge?.appendLog?.(
       `${new Date(entry.at).toISOString()} #${String(entry.seq).padStart(4, '0')} ` +
         `${level.toUpperCase()} [${scope}] ${line}`
     )
+  } catch {
+    // WebView 重建期间桥可能已失效，内存日志依然可用。
   }
 }
 
@@ -121,6 +130,7 @@ export const formatLog = (list: readonly LogEntry[] = entries): string => {
 
 export const clearLog = () => {
   entries.length = 0
+  dropped = 0
 }
 
 /** 环境摘要：排查第一眼看的就是这些 */
@@ -163,11 +173,11 @@ export const installLogHandlers = () => {
       kind: event.error instanceof Error ? errorSummary(event.error) : 'unknown',
       frames: (event.error instanceof Error ? (event.error.stack ?? '') : '')
         .split('\n')
-        .filter((line) => line.includes('/src/'))
-        .map((line) => line.trim().replace(/^at\\s+/, '').slice(0, 80))
+        .map((line) => line.match(/\/src\/[\w./-]+:\d+:\d+/)?.[0])
+        .filter(Boolean)
         .slice(0, 5),
     })
-  })
+  }, true)
   window.addEventListener('unhandledrejection', (event) => {
     // 同时打 console：WebChromeClient 会把 console 转进 logcat，adb 在场时能直接看
     const reason = event.reason
@@ -249,7 +259,7 @@ export const resetBootFailures = () => {
 /**
  * 命中测试：白屏时「屏幕上到底画了什么」。
  *
- * 取屏幕中轴三个点（上/中/下）做 elementFromPoint，把标签、class 与文本前若干字记下来。
+ * 取屏幕中轴三个点（上/中/下）做 elementFromPoint，只记录标签和样式类。
  * 如果三个点都落在同一层白色容器上，说明是覆盖层；如果落在 body 上，
  * 说明该区域根本没渲染内容——两种原因完全不同。
  */
@@ -264,8 +274,7 @@ export const logHitTest = (tag: string) => {
         return 'null'
       }
       const className = typeof element.className === 'string' ? element.className : ''
-      const text = (element.textContent ?? '').trim().replace(/\s+/g, ' ').slice(0, 24)
-      return `${element.tagName.toLowerCase()}.${className.split(' ')[0] || '-'}${text === '' ? '' : `「${text}」`}`
+      return `${element.tagName.toLowerCase()}.${className.split(' ')[0] || '-'}`
     })
     push('info', 'layout', `hittest ${tag}`, { points: samples })
   } catch {
@@ -279,8 +288,8 @@ export const logSettingsPresence = (tag: string) => {
     // 设置是一项一个键（settings.ts 的 KEYS），不是单个 JSON
     const raw = localStorage.getItem('deepsleep:api-key')
     const key = raw ?? ''
-    push('info', 'settings', `${tag}: apiKey=${key.trim() === '' ? 'missing' : 'present'}`, {
-      len: key.length,
+    push('info', 'settings', tag, {
+      hasApiKey: key.trim() !== '',
       storageKeys: Object.keys(localStorage).length,
     })
   } catch (error) {
@@ -309,7 +318,7 @@ export const logLayout = (tag: string) => {
   }
 }
 /**
- * 九宫格命中测试：把屏幕上 3×3 个点命中的元素标签与文本记下来。
+ * 九宫格命中测试：只记屏幕上 3×3 个点命中的标签和样式类。
  *
  * 用途：白屏时回答「屏幕上到底是不是我们的界面」。原生侧只能量像素，
  * 分不清「白色的是我们的空态页面」和「白色的是没画出来的表面」。
@@ -370,7 +379,7 @@ const summarizeConsoleArg = (value: unknown): string => {
     return `string(${value.length})`
   }
   if (typeof value === 'object' && value !== null) {
-    return `object(${Object.keys(value as Record<string, unknown>).slice(0, 4).join(',')})`
+    return 'object'
   }
   return typeof value
 }

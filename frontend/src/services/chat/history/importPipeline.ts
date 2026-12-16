@@ -5,11 +5,11 @@
  * 372 MB 的包在手机上读成 File 就要 700 MB 堆，提交时还要把 450 MB 再拷一遍，
  * 这条路走不通；改成按会话推进后，峰值只由最大的那个会话决定。
  *
- * 起点是「本地数据已经被清空」：调用方负责清库与失败时的界面处理，
- * 这里只管写。写了一半中断，已写入的会话留在库里，下次可以用 `done` 续传。
+ * 由调用方提供暂存区，完成后才原子合并或替换。中断不影响正式历史。
  */
 import type { ArchiveAttachment, ArchiveRef, HistoryArchive } from './archive.js'
 import { BackupError } from './errors.js'
+import { ZipError } from './zip.js'
 import type { Session } from '../types.js'
 
 export type ImportedFile = { id: string; blob: Blob }
@@ -38,6 +38,7 @@ export type ImportResult = {
   imported: number
   skipped: number
   files: number
+  corruptFiles: number
   bytes: number
 }
 
@@ -56,8 +57,9 @@ const referencedFiles = (
   session: Session,
   sessionId: string,
   strict: boolean
-): { id: string; attachment: ArchiveAttachment }[] => {
+) => {
   const wanted: { id: string; attachment: ArchiveAttachment }[] = []
+  let missing = 0
   const seen = new Set<string>()
   for (const message of session.messages) {
     if (message.role !== 'user') {
@@ -79,18 +81,21 @@ const referencedFiles = (
       if (seen.has(file.id)) {
         continue
       }
+      seen.add(file.id)
       const attachment = archive.fileOf(sessionId, file.id)
       if (attachment === undefined) {
-        if (strict && archive.expectsAttachment(sessionId, file.id)) {
-          throw new BackupError('backupIncomplete')
+        if (archive.expectsAttachment(sessionId, file.id, strict)) {
+          if (strict) {
+            throw new BackupError('backupIncomplete')
+          }
+          missing += 1
         }
         continue
       }
-      seen.add(file.id)
       wanted.push({ id: file.id, attachment })
     }
   }
-  return wanted
+  return { wanted, missing }
 }
 
 /** 读原件；损坏或缺失的跳过，聊天里那条附件退化成只有文件名。 */
@@ -99,13 +104,13 @@ const readFiles = async (
   session: Session,
   sessionId: string,
   strict: boolean
-): Promise<ImportedFile[]> => {
-  const wanted = referencedFiles(archive, session, sessionId, strict)
+): Promise<{ originals: ImportedFile[]; corrupt: number }> => {
+  const { wanted, missing } = referencedFiles(archive, session, sessionId, strict)
   const files: ImportedFile[] = []
   for (let at = 0; at < wanted.length; at += FILE_CONCURRENCY) {
     const batch = await Promise.all(
       wanted.slice(at, at + FILE_CONCURRENCY).map(async (item) => {
-        const blob = await archive.attachmentBlob(item.attachment, strict)
+        const blob = await archive.attachmentBlob(item.attachment, true)
         if (strict && blob === undefined) {
           throw new BackupError('backupIncomplete')
         }
@@ -118,7 +123,7 @@ const readFiles = async (
       }
     }
   }
-  return files
+  return { originals: files, corrupt: missing + wanted.length - files.length }
 }
 
 /**
@@ -147,6 +152,7 @@ export const runImport = async (
   let imported = 0
   let skipped = 0
   let files = 0
+  let corruptFiles = 0
   let bytes = 0
   const report = (title: string) =>
     onProgress?.({
@@ -171,7 +177,8 @@ export const runImport = async (
       // 直接调 `sessionFromArchive` 会绕过绑定，附件原件全查不到（MIME 也是空）。
       session = await archive.sessionOf(ref, strict)
     } catch (error) {
-      if (!strict && error instanceof BackupError) {
+      // CRC 及解压格式错误仅影响当前条目。读源中断、存储异常仍须整体回滚。
+      if (!strict && (error instanceof BackupError || (error instanceof ZipError && error.code === 'corrupt'))) {
         skipped += 1
         bytes += ref.bytes
         report('')
@@ -185,12 +192,13 @@ export const runImport = async (
       ...(ref.title === '' ? {} : { title: ref.title }),
       ...(ref.pinned ? { pinned: true } : {}),
     }
-    const originals = options.includeAttachments
+    const { originals, corrupt } = options.includeAttachments
       ? await readFiles(archive, merged, ref.id, strict)
-      : []
+      : { originals: [], corrupt: 0 }
     await sink.putSession(merged, originals)
     imported += 1
     files += originals.length
+    corruptFiles += corrupt
     bytes += ref.bytes
     for (const file of originals) {
       bytes += file.blob.size
@@ -200,5 +208,5 @@ export const runImport = async (
   if (skipped > 0) {
     report('')
   }
-  return { imported, skipped, files, bytes }
+  return { imported, skipped, files, corruptFiles, bytes }
 }

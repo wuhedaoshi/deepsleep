@@ -179,6 +179,8 @@
 }
 
 .hitTitle {
+  color: var(--dsw-alias-label-primary);
+  max-width: 100%;
   font-size: 15px;
   line-height: 22px;
   overflow: hidden;
@@ -187,6 +189,7 @@
 }
 
 .hitSnippet {
+  max-width: 100%;
   font-size: 12px;
   line-height: 18px;
   color: var(--text-tertiary, #9ca3af);

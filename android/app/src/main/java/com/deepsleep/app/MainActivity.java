@@ -32,6 +32,7 @@ import java.io.FileInputStream;
 import java.io.FileWriter;
 import android.util.Base64;
 import android.app.Activity;
+import android.app.UiModeManager;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.net.Uri;
@@ -112,28 +113,11 @@ public class MainActivity extends Activity {
             }
             addContentUri(uris, single);
         }
-        String extras = "";
-        try {
-            if (hasData && data.getExtras() != null) {
-                StringBuilder keys = new StringBuilder();
-                for (String key : data.getExtras().keySet()) {
-                    if (keys.length() > 0) {
-                        keys.append(',');
-                    }
-                    keys.append(key);
-                }
-                extras = keys.toString();
-            }
-        } catch (RuntimeException ignored) {
-            // extras 读失败不能影响有效 URI 的交付
-            extras = "<unreadable>";
-        }
         appendLogLine(javaDate() + " INFO [chooser] result"
                 + " code=" + resultCode
                 + " hasData=" + hasData
                 + " clip=" + clipCount
                 + " single=" + (single != null)
-                + " extras=[" + extras + "]"
                 + " delivered=" + uris.size()
                 + " callback=" + hadCallback);
         if (resultCode != RESULT_OK || uris.isEmpty()) {
@@ -156,11 +140,36 @@ public class MainActivity extends Activity {
     private static final int REQ_RECORD_AUDIO = 2001;
     private ValueCallback<Uri[]> filePathCallback;
     private WebView web;
+    private android.widget.ProgressBar launchProgress;
+    private final Runnable hideLaunchProgress = this::finishLaunchProgress;
+    private final Runnable showLaunchProgress = () -> {
+        if (isFinishing() || isDestroyed() || web == null || launchProgress != null) return;
+        int size = Math.round(30 * getResources().getDisplayMetrics().density);
+        launchProgress = new android.widget.ProgressBar(this);
+        launchProgress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Color.rgb(82, 131, 246)));
+        addContentView(launchProgress, new android.widget.FrameLayout.LayoutParams(
+                size, size, android.view.Gravity.CENTER));
+        web.postDelayed(hideLaunchProgress, 8000);
+    };
+
+    private void finishLaunchProgress() {
+        if (web != null) {
+            web.removeCallbacks(showLaunchProgress);
+            web.removeCallbacks(hideLaunchProgress);
+        }
+        if (launchProgress == null) return;
+        ViewGroup parent = (ViewGroup) launchProgress.getParent();
+        if (parent != null) parent.removeView(launchProgress);
+        launchProgress = null;
+    }
     private boolean waitingForForegroundFocus;
     private long foregroundFrameRequest;
+    private Runnable pendingBack;
     /** 强引用 JS 桥对象：只被行内表达式引用的话，GC 之后桥就失效了（见 addJavascriptInterface 处的注释）。 */
     private Object nativeBridge;
     private PrivateBackups privateBackups;
+    private ChatRecovery recovery;
+    private RollingRecovery rolling;
     /** 白屏诊断与自动恢复 */
     private BlankScreenGuard blankGuard;
     /** 渲染进程重建次数：只在本进程内累计，页面正常加载后归零（不能持久化，否则装一次就永久用完） */
@@ -214,28 +223,36 @@ public class MainActivity extends Activity {
             return "";
         }
         File file = new File(dir, LOG_FILE);
-        if (!file.exists()) {
-            return "";
+        int limit = maxChars <= 0 ? 4000 : Math.min(maxChars, 256 * 1024);
+        String tail = readLogPart(file, limit);
+        int remaining = limit - (int) Math.min(limit, file.length());
+        if (remaining > 0) {
+            return readLogPart(new File(dir, LOG_FILE + ".1"), remaining) + tail;
         }
-        int limit = maxChars <= 0 ? 4000 : maxChars;
+        return tail;
+    }
+
+    private String readLogPart(File file, int limit) {
+        if (!file.isFile()) return "";
         try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "r")) {
             long length = raf.length();
             int take = (int) Math.min(length, limit);
             byte[] buffer = new byte[take];
-            raf.seek(length - take);
+            long start = length - take;
+            raf.seek(start == 0 ? 0 : start - 1);
+            boolean partial = start > 0 && raf.read() != '\n';
             raf.readFully(buffer);
             // 从中间切会劈开多字节字符，导致首行乱码：退到第一个换行之后
             int offset = 0;
-            while (offset < take - 1 && !(buffer[offset] == '\n')) {
-                offset += 1;
-            }
-            if (offset >= take - 1) {
-                offset = 0;
+            if (partial) {
+                while (offset < take && buffer[offset++] != '\n') {
+                    // Skip the incomplete first record, including its newline.
+                }
             }
             return new String(buffer, offset, take - offset,
                     java.nio.charset.StandardCharsets.UTF_8);
         } catch (IOException error) {
-            Log.w(TAG, "readLogTail failed: " + error.getMessage());
+            Log.w(TAG, "readLogTail failed: " + error.getClass().getSimpleName());
             return "";
         }
     }
@@ -266,7 +283,7 @@ public class MainActivity extends Activity {
                     writer.close();
                 }
             } catch (Exception error) {
-                Log.w(TAG, "appendLog failed: " + error.getMessage());
+                Log.w(TAG, "appendLog failed: " + error.getClass().getSimpleName());
             }
         }
     }
@@ -305,8 +322,9 @@ public class MainActivity extends Activity {
         appendLogLine(javaDate() + " INFO [native] onCreate");
         startServer();
         web = new WebView(this);
-        int nightMode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        applyWebBackground(nightMode == Configuration.UI_MODE_NIGHT_YES);
+        String preference = getSharedPreferences("appearance", MODE_PRIVATE).getString("theme", "system");
+        applyWebBackground("dark".equals(preference) ||
+                ("system".equals(preference) && systemDark()));
         // 不额外加硬件层：LAYER_TYPE_HARDWARE 只是多套一层离屏缓冲，不是「让它画出来」的开关，
         // 反而可能是白屏的诱因之一。BlankScreenGuard 目前只采样写日志，不做自动恢复。
         // 保持默认绘制路径；不根据历史结论强制软件层（会让正常机器的滚动变慢）
@@ -369,7 +387,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPageCommitVisible(WebView view, String url) {
                 appendLogLine(javaDate()
-                        + " INFO [native] onPageCommitVisible " + url);
+                        + " INFO [native] onPageCommitVisible");
                 if (snapshot != null) {
                     snapshot.noteCommitVisible();
                 }
@@ -377,12 +395,13 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                finishLaunchProgress();
                 // 与 JS 的 [boot] 打点对照：能判断白屏是「页面没加载出来」还是「加载了但脚本挂了」
                 appendLogLine(javaDate()
-                        + " INFO [native] onPageFinished " + url);
+                        + " INFO [native] onPageFinished");
                 rendererRebuilds = 0;
                 if (snapshot != null) {
-                    snapshot.notePageFinished(url);
+                    snapshot.notePageFinished();
                 }
             }
 
@@ -392,9 +411,10 @@ public class MainActivity extends Activity {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
                     return;
                 }
+                if (request.isForMainFrame()) finishLaunchProgress();
                 appendLogLine(javaDate()
                         + " ERROR [native] onReceivedError " + error.getErrorCode()
-                        + " " + error.getDescription() + " " + request.getUrl());
+                        + " mainFrame=" + request.isForMainFrame());
                 if (request.isForMainFrame() && snapshot != null && hasWindowFocus()) {
                     snapshot.capture("load-error");
                 }
@@ -407,8 +427,7 @@ public class MainActivity extends Activity {
              */
             @Override
             public boolean onConsoleMessage(ConsoleMessage message) {
-                Log.i("deepsleep", message.messageLevel() + ": " + message.message()
-                        + " @" + message.sourceId() + ":" + message.lineNumber());
+                Log.i("deepsleep", message.messageLevel() + " line=" + message.lineNumber());
                 return true;
             }
             @Override
@@ -454,7 +473,7 @@ public class MainActivity extends Activity {
                 // blob: / data: 这类地址只在本进程的渲染器里有效，交给新窗口也打不开——之前
                 // 返回 false 会让 WebView 建出一个空白窗口（黑屏），返回键再把页面历史弹掉，
                 // 用户就回到「新对话」了。这里不提供窗口（不调用 sendToTarget），静默丢弃。
-                Log.i(TAG, "onCreateWindow dropped: " + data);
+                Log.i(TAG, "onCreateWindow dropped");
                 return true;
             }
 
@@ -522,7 +541,7 @@ public class MainActivity extends Activity {
                             return true;
                         } catch (Exception pickerError) {
                             // 没有 Photo Picker（旧系统/定制 ROM）→ 落到下面的 OPEN_DOCUMENT
-                            appendLogLine(javaDate() + " WARN [chooser] picker unavailable: " + pickerError);
+                            appendLogLine(javaDate() + " WARN [chooser] picker unavailable: " + pickerError.getClass().getSimpleName());
                         }
                     }
                     if (mimes.isEmpty()) {
@@ -544,7 +563,7 @@ public class MainActivity extends Activity {
                     startActivityForResult(intent, REQ_FILE_CHOOSER);
                     return true;
                 } catch (Exception e) {
-                    appendLogLine(javaDate() + " ERROR [chooser] launch failed: " + e);
+                    appendLogLine(javaDate() + " ERROR [chooser] launch failed: " + e.getClass().getSimpleName());
                     filePathCallback = null;
                     return false;
                 }
@@ -554,7 +573,46 @@ public class MainActivity extends Activity {
         // GC 之后 JS 侧的调用会报 “Java bridge method can't be invoked on a non-injected object”
         // ——导入 364 MB 归档之后内存压力一大就复现，导出正好撞上。
         if (privateBackups == null) privateBackups = new PrivateBackups(getNoBackupFilesDir());
+        if (recovery == null) recovery = new ChatRecovery(getNoBackupFilesDir());
+        if (rolling == null) rolling = new RollingRecovery(getNoBackupFilesDir());
         class NativeBridge {
+            @JavascriptInterface public String listRecovery() { return recovery.list(); }
+            @JavascriptInterface public String beginRecovery(String id, String slot, long offset) {
+                return "0".equals(slot) ? "" : recovery.begin(id, slot, offset);
+            }
+            @JavascriptInterface public boolean appendRecovery(String chunk) { return recovery.append(chunk); }
+            @JavascriptInterface public long finishRecovery() { return recovery.finish(); }
+            @JavascriptInterface public void abortRecovery() { recovery.abort(); }
+            @JavascriptInterface public String readRecovery(String name, long offset, int size) {
+                return recovery.read(name, offset, size);
+            }
+            @JavascriptInterface public String rollingName(String id) { return id == null ? "" : ChatRecovery.key(id) + ".0.jsonl"; }
+            @JavascriptInterface public String beginRolling(String id, long offset) { return rolling.begin(id, offset); }
+            @JavascriptInterface public int pushRolling(String chunk) { return rolling.push(chunk); }
+            @JavascriptInterface public long rollingResult() { return rolling.result(); }
+            @JavascriptInterface public void cancelRolling() { rolling.cancel(); }
+            @JavascriptInterface public boolean removeRecovery(String name) {
+                if (name == null) return false;
+                rolling.beforeDelete(name);
+                return recovery.remove(name);
+            }
+            @JavascriptInterface public void forgetRecovery(String id) {
+                if (id == null) return;
+                rolling.beforeDelete(ChatRecovery.key(id) + ".0.jsonl");
+                if (!recovery.forget(id)) logNative("会话副本未能全部删除");
+            }
+            @JavascriptInterface public void clearRecovery() {
+                rolling.beforeDelete(null);
+                if (!recovery.forget(null)) logNative("恢复目录未能完全清理");
+            }
+            @JavascriptInterface public long storageFreeBytes() { return getNoBackupFilesDir().getUsableSpace(); }
+            @JavascriptInterface public boolean isSystemDark() { return systemDark(); }
+            @JavascriptInterface public void setThemePreference(String theme) {
+                if ("dark".equals(theme) || "light".equals(theme) || "system".equals(theme)) {
+                    getSharedPreferences("appearance", MODE_PRIVATE).edit().putString("theme", theme).apply();
+                    runOnUiThread(() -> syncLaunchTheme(theme));
+                }
+            }
             @JavascriptInterface public void setWebThemeDark(boolean dark) {
                 runOnUiThread(() -> applyWebBackground(dark));
             }
@@ -653,7 +711,7 @@ public class MainActivity extends Activity {
             public boolean beginArchiveSave(String name) {
                 boolean accepted = startArchiveSave(name);
                 // 桥上的每一步都留痕：APK 里没有 chrome://inspect，导出出问题只能看 logcat。
-                Log.i(TAG, "beginArchiveSave(" + name + ") -> " + accepted + " state=" + archiveState);
+                Log.i(TAG, "beginArchiveSave accepted=" + accepted + " state=" + archiveState);
                 return accepted;
             }
 
@@ -672,7 +730,7 @@ public class MainActivity extends Activity {
             public boolean writeArchiveChunk(String base64) {
                 boolean accepted = enqueueArchiveChunk(base64);
                 if (!accepted) {
-                    Log.w(TAG, "writeArchiveChunk rejected state=" + archiveState + " err=" + archiveError);
+                    Log.w(TAG, "writeArchiveChunk rejected state=" + archiveState);
                 }
                 return accepted;
             }
@@ -680,7 +738,7 @@ public class MainActivity extends Activity {
             @JavascriptInterface
             public String finishArchiveSave() {
                 String path = completeArchiveSave();
-                Log.i(TAG, "finishArchiveSave -> \"" + path + "\" err=" + archiveError);
+                Log.i(TAG, "finishArchiveSave saved=" + (path != null && !path.isEmpty()));
                 return path;
             }
 
@@ -742,7 +800,7 @@ public class MainActivity extends Activity {
                     });
                     return true;
                 } catch (Throwable error) {
-                    Log.w(TAG, "copyToClipboard failed: " + error.getMessage());
+                    Log.w(TAG, "copyToClipboard failed: " + error.getClass().getSimpleName());
                     return false;
                 }
             }
@@ -750,7 +808,9 @@ public class MainActivity extends Activity {
             /** 原生日志的最后 N 个字符：导出的日志要同时含前端事件与原生生命周期 */
             @JavascriptInterface
             public String readLogTail(int maxChars) {
-                return readLogTailInternal(maxChars);
+                synchronized (logLock) {
+                    return readLogTailInternal(maxChars);
+                }
             }
 
             /** 日志文件绝对路径，界面上展示给用户，方便自己去找 */
@@ -772,6 +832,8 @@ public class MainActivity extends Activity {
             }
         });
         setContentView(web);
+        // 快速启动没有中间画面。慢设备在 WebView 完成首次加载前也能看到进度。
+        web.postDelayed(showLaunchProgress, 450);
         blankGuard.attachDrawListener();
         snapshot = new DiagnosticSnapshot(this, web, new DiagnosticSnapshot.Sink() {
             @Override
@@ -893,7 +955,7 @@ public class MainActivity extends Activity {
                 // （实测 HyperOS 上 RESULT_OK 但返回 null → 页面收不到文件）。
                 uris = extractUris(resultCode, data, pending != null);
             } catch (Exception parseError) {
-                appendLogLine(javaDate() + " ERROR [chooser] parse failed: " + parseError);
+                appendLogLine(javaDate() + " ERROR [chooser] parse failed: " + parseError.getClass().getSimpleName());
                 uris = null;
             }
             if (uris != null) {
@@ -920,9 +982,41 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
     }
 
+    private boolean systemDark() {
+        return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    /** Android 12+ draws its own splash before the Activity can set window colors. */
+    private void syncLaunchTheme(String preference) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || isFinishing() || isDestroyed()) return;
+        android.content.SharedPreferences appearance = getSharedPreferences("appearance", MODE_PRIVATE);
+        if (preference.equals(appearance.getString("launchTheme", "system"))) return;
+        int mode = "dark".equals(preference) ? UiModeManager.MODE_NIGHT_YES :
+                "light".equals(preference) ? UiModeManager.MODE_NIGHT_NO : UiModeManager.MODE_NIGHT_AUTO;
+        try {
+            getSystemService(UiModeManager.class).setApplicationNightMode(mode);
+            appearance.edit().putString("launchTheme", preference).apply();
+        } catch (RuntimeException e) {
+            logNative("无法同步启动主题 " + e.getClass().getSimpleName());
+        }
+    }
+
     private void applyWebBackground(boolean dark) {
+        if (isDestroyed()) return;
         int color = dark ? Color.rgb(21, 21, 23) : Color.WHITE;
         getWindow().setBackgroundDrawable(new ColorDrawable(color));
+        getWindow().setStatusBarColor(Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? color : Color.BLACK);
+        getWindow().setNavigationBarColor(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? color : Color.BLACK);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            View decor = getWindow().getDecorView();
+            int flags = decor.getSystemUiVisibility();
+            int lightBars = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                lightBars |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            decor.setSystemUiVisibility(dark ? flags & ~lightBars : flags | lightBars);
+        }
         if (web != null) {
             web.setBackgroundColor(color);
         }
@@ -930,6 +1024,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        cancelPendingBack();
         appendLogLine(javaDate() + " INFO [native] onPause"
                 + " hasFocus=" + hasWindowFocus() + " webViewShown=" + (web != null && web.isShown()));
         waitingForForegroundFocus = false;
@@ -1008,10 +1103,17 @@ public class MainActivity extends Activity {
                 + " uiMode=" + newConfig.uiMode + " w=" + newConfig.screenWidthDp
                 + " h=" + newConfig.screenHeightDp + " density=" + newConfig.densityDpi);
         super.onConfigurationChanged(newConfig);
+        if (web != null && "system".equals(getSharedPreferences("appearance", MODE_PRIVATE)
+                .getString("theme", "system"))) {
+            applyWebBackground(systemDark());
+            web.evaluateJavascript("window.dispatchEvent(new Event('deepsleep-theme-change'))", null);
+        }
     }
 
     @Override
     protected void onDestroy() {
+        cancelPendingBack();
+        finishLaunchProgress();
         // 记录销毁原因：recreate 循环的现场全靠这行区分
         appendLogLine(javaDate()
                 + " INFO [native] onDestroy isFinishing=" + isFinishing());
@@ -1053,6 +1155,8 @@ public class MainActivity extends Activity {
             web = null;
         }
         if (privateBackups != null) privateBackups.abort();
+        if (recovery != null) recovery.abort();
+        if (rolling != null) rolling.cancel();
         super.onDestroy();
     }
 
@@ -1119,7 +1223,7 @@ public class MainActivity extends Activity {
 
     /** SAF 回调：输出流必须在这里打开（写权限绑在这次 result 上），之后交给写线程。 */
     private void openArchiveTarget(int resultCode, Intent data) {
-        Log.i(TAG, "openArchiveTarget resultCode=" + resultCode + " data=" + data);
+        Log.i(TAG, "openArchiveTarget resultCode=" + resultCode + " hasData=" + (data != null));
         Uri target = data == null ? null : data.getData();
         if (resultCode != RESULT_OK || target == null) {
             settleArchiveSave("cancelled");
@@ -1195,7 +1299,7 @@ public class MainActivity extends Activity {
 
     /** 收尾：清队列、等写线程退出、关流、删半成品——失败时不在 Downloads 里留坏文件。 */
     private void settleArchiveSave(String reason) {
-        Log.w(TAG, "settleArchiveSave(" + reason + ") state=" + archiveState);
+        Log.w(TAG, "settleArchiveSave state=" + archiveState);
         if (archiveState == ARCHIVE_IDLE && archiveUri == null && archiveOut == null) {
             return;
         }
@@ -1364,10 +1468,48 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    private void cancelPendingBack() {
+        if (pendingBack != null && web != null) {
+            web.removeCallbacks(pendingBack);
+        }
+        pendingBack = null;
+    }
+
     @Override
     public void onBackPressed() {
-        if (web != null && web.canGoBack()) web.goBack();
-        else super.onBackPressed();
+        final WebView current = web;
+        if (current == null) {
+            super.onBackPressed();
+            return;
+        }
+        if (pendingBack != null) return;
+        // 图片预览已经通过 pushState 建立了返回记录。
+        if (current.canGoBack()) {
+            current.goBack();
+            return;
+        }
+        // 无浮层时退到后台，避免低版本 Android 直接销毁仍有未保存内容的页面。
+        // 页面未响应时仍可离开，且切到后台后旧回调不会影响下一次打开。
+        final Runnable leave = () -> {
+            pendingBack = null;
+            if (web == current && hasWindowFocus() && !isFinishing() && !isDestroyed()) {
+                moveTaskToBack(true);
+            }
+        };
+        pendingBack = leave;
+        current.postDelayed(leave, 1500L);
+        try {
+            current.evaluateJavascript(
+                    "document.dispatchEvent(new Event('deepsleep-back',{bubbles:true,cancelable:true}))",
+                    result -> {
+                        if (pendingBack != leave) return;
+                        cancelPendingBack();
+                        if (!"false".equals(result)) leave.run();
+                    });
+        } catch (RuntimeException ignored) {
+            cancelPendingBack();
+            leave.run();
+        }
     }
 
     /** 本地 HTTP 服务是进程级的：Activity 重建（旋转/配置变化/recreate）不应再起一份 */
@@ -1458,7 +1600,7 @@ public class MainActivity extends Activity {
                                         handle(socket);
                                     } catch (RuntimeException unexpected) {
                                         // 畸形请求不能把工作线程的未捕获异常抛成进程崩溃。
-                                        Log.w(TAG, "http handler failed: " + unexpected);
+                                        Log.w(TAG, "http handler failed: " + unexpected.getClass().getSimpleName());
                                         closeQuietly(socket);
                                     }
                                 }
@@ -1474,7 +1616,7 @@ public class MainActivity extends Activity {
                     synchronized (MainActivity.class) {
                         serverStarted = false;
                     }
-                    logNative("本地服务启动失败：" + error.getMessage());
+                    logNative("本地服务启动失败：" + error.getClass().getSimpleName());
                 }
             }
         });

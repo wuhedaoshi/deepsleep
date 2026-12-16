@@ -1,6 +1,6 @@
 import { createId } from '../../utils/id.js'
 import { errorSummary, logError, logInfo } from '../log.js'
-import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import { openDB, type DBSchema, type IDBPDatabase, type IDBPTransaction, type StoreNames } from 'idb'
 import { toSessionSummary, type Message, type Session, type SessionSummary } from './types.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
@@ -13,15 +13,25 @@ export type StoredFile = {
 }
 
 /** 文件引用留在摘要中，删除会话时通过索引判断原件是否仍被引用。 */
-type SessionRecord = Omit<Session, 'messages'> & { messages?: Message[]; revision?: string }
+type SessionRecord = Omit<Session, 'messages'> & {
+  messages?: Message[]
+  revision?: string
+  messageCount?: number
+}
 const sessionMetadata = (session: Session): SessionRecord => {
-  const record: SessionRecord = { ...session }
+  const record: SessionRecord = { ...session, messageCount: session.messages.length }
   delete record.messages
   return record
 }
 type MessageRecord = { sessionId: string; position: number; message: Message }
 
-type StoredSessionSummary = SessionSummary & { fileIds: string[] }
+type StoredSessionSummary = SessionSummary & {
+  fileIds: string[]
+  messageRows?: number
+  incomplete?: true
+  recoveredWithoutMetadata?: true
+  acknowledgedMissing?: true
+}
 
 interface ChatDB extends DBSchema {
   /** 当前使用的会话，界面读写都在这里 */
@@ -52,6 +62,7 @@ export const setConnectionTerminatedHandler = (handler: (() => void) | null): vo
 
 const storedSummary = (session: Session): StoredSessionSummary => ({
   ...toSessionSummary(session),
+  messageRows: session.messages.length,
   fileIds: [
     ...new Set(
       session.messages.flatMap((message) =>
@@ -82,7 +93,8 @@ export const releaseMessageCache = (id: string): void => {
 const writeMessages = async (
   target: { delete(key: IDBKeyRange): Promise<void>; put(record: MessageRecord): Promise<unknown> },
   session: Session,
-  previous?: Message[]
+  previous?: Message[],
+  changed?: number[]
 ) => {
   // 同一事务里先同步发起全部请求再统一等待，避免长会话逐条 await 产生大量事件循环往返。
   const writes: Promise<unknown>[] = []
@@ -107,6 +119,7 @@ const writeMessages = async (
   for (let position = 0; position < session.messages.length; position += 1) {
     const message = session.messages[position]
     if (previous?.[position] !== message) {
+      changed?.push(position)
       queue(() => target.put({ sessionId: session.id, position, message }))
     }
   }
@@ -131,7 +144,8 @@ const openDatabase = (): Promise<IDBPDatabase<ChatDB>> => {
   // 这个连接对应的打开 promise；terminated/blocking 只能清理属于它的 dbPromise。
   let self: Promise<IDBPDatabase<ChatDB>> | null = null
   const opening = openDB<ChatDB>('deepsleep', DB_VERSION, {
-    upgrade(db, _oldVersion, _newVersion, tx) {
+    upgrade(db, oldVersion, newVersion, tx) {
+      logInfo('storage', '数据库初始化或升级', { oldVersion, newVersion })
       // The open request reports an aborted upgrade; consume the transaction rejection too.
       void tx.done.catch(() => {})
       for (const name of ['sessions', 'files', 'sessionsStaging', 'filesStaging'] as const) {
@@ -174,6 +188,9 @@ const openDatabase = (): Promise<IDBPDatabase<ChatDB>> => {
         logError('storage', '连接终止后的缓存清理失败', { reason: errorSummary(error) })
       }
     },
+  }).then((connection) => {
+    logInfo('storage', '数据库连接已打开', { version: connection.version })
+    return connection
   }).catch((error: unknown) => {
     if (self === null || dbPromise === self) {
       dbPromise = null
@@ -186,48 +203,211 @@ const openDatabase = (): Promise<IDBPDatabase<ChatDB>> => {
 
 const getDB = () => (dbPromise ??= openDatabase())
 
-export const countSavedSessions = async (): Promise<number> => (await getDB()).count('sessionSummaries')
+export const countSavedSessions = async (): Promise<number> => (await getDB()).count('sessions')
 
-export const loadSessionSummaries = async (): Promise<SessionSummary[]> => {
-  const db = await getDB()
-  const available = await db.getAll('sessionSummaries')
-  if (available.length > 0) {
-    return available.map(toSessionSummary)
+type HistoryTransaction = IDBPTransaction<ChatDB, StoreNames<ChatDB>[], 'readwrite'>
+type SessionIndex = { summaries: SessionSummary[]; missing: number; missingIds: string[] }
+
+// 升级旧库和合并导入才核对第三张表。小库一次取键，大库分批计数，
+// 只有发现未知会话才按复合键跳读，避免把几十万条消息键同时搬进内存。
+const countMessageRows = async (tx: HistoryTransaction, keys: string[], total: number) => {
+  const table = tx.objectStore('messages')
+  const counts = new Map<string, number>()
+  if (total <= 8192) {
+    for (const [id] of await table.getAllKeys()) {
+      counts.set(id, (counts.get(id) ?? 0) + 1)
+    }
+    return counts
   }
-  const tx = db.transaction(['sessionSummaries', 'sessions', 'messages'], 'readwrite')
-  const restored = await Promise.all([
-    (async () => {
-      const summaries = tx.objectStore('sessionSummaries')
-      try {
-        const existing = await summaries.getAll()
-        if (existing.length > 0) {
-          return existing
-        }
-        const rebuilt: StoredSessionSummary[] = []
-        for (let cursor = await tx.objectStore('sessions').openCursor(); cursor; cursor = await cursor.continue()) {
-          const value = cursor.value
-          const messages = value.messages ??
-            (await tx.objectStore('messages').getAll(messageRange(value.id))).map(({ message }) => message)
-          const summary = storedSummary({ ...value, messages })
-          await summaries.put(summary)
-          rebuilt.push(summary)
-        }
-        return rebuilt
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
+  let accounted = 0
+  for (let offset = 0; offset < keys.length; offset += 64) {
+    const batch = keys.slice(offset, offset + 64)
+    const sizes = await Promise.all(batch.map((id) => table.count(messageRange(id))))
+    sizes.forEach((size, index) => {
+      if (size) {
+        counts.set(batch[index], size)
+        accounted += size
       }
-    })(),
-    tx.done,
-  ])
-  logInfo('storage', restored[0].length > 0 ? '已从会话正文重建空摘要索引' : '摘要与会话正文均为空', {
-    sessionCount: restored[0].length,
-  })
-  return restored[0].map(toSessionSummary)
+    })
+  }
+  if (accounted < total) {
+    let cursor = await table.openKeyCursor()
+    while (cursor) {
+      const [id, position] = cursor.primaryKey
+      if (!counts.has(id)) {
+        counts.set(id, await table.count(messageRange(id)))
+      }
+      cursor = position < Number.MAX_SAFE_INTEGER
+        ? await cursor.continue([id, Number.MAX_SAFE_INTEGER])
+        : await cursor.continue()
+    }
+  }
+  return counts
 }
 
-export const loadSession = async (id: string): Promise<Session | undefined> => {
-  const tx = (await getDB()).transaction(['sessions', 'messages'])
+const expectedRows = (rows: StoredSessionSummary[]) =>
+  rows.reduce((total, row) => total + (row.acknowledgedMissing ? 0 : row.messageRows ?? 0), 0)
+
+// 按 ID 检查，两个表数量相同也可能分别缺失不同的记录。
+const reconcileIndex = async (tx: HistoryTransaction) => {
+  const sessions = tx.objectStore('sessions')
+  const summaries = tx.objectStore('sessionSummaries')
+  const messagesTable = tx.objectStore('messages')
+  const [keys, rows, total] = await Promise.all([
+    sessions.getAllKeys(), summaries.getAll(), messagesTable.count(),
+  ])
+  const counts = await countMessageRows(tx, keys, total)
+  const owners = new Set(counts.keys())
+  const ids = new Set(keys)
+  const indexed = new Map(rows.map((row) => [row.id, row]))
+  const incomplete = new Set<string>()
+  const upgraded: StoredSessionSummary[] = []
+  let rebuilt = 0
+  for (const id of ids) {
+    const row = indexed.get(id)
+    if (row) {
+      const expected = row.messageRows
+      if (expected === undefined) {
+        // 只为旧摘要补一次分表行数，不读、不搬迁 v11 的内联正文。
+        row.messageRows = counts.get(id) ?? 0
+        upgraded.push(row)
+      } else if (expected !== (counts.get(id) ?? 0)) {
+        incomplete.add(id)
+      }
+      if (row.incomplete) {
+        incomplete.add(id)
+      }
+      continue
+    }
+    const stored = await sessions.get(id)
+    if (!stored) {
+      throw new Error('MISSING_SESSION')
+    }
+    const messages = stored.messages ?? (await messagesTable.getAll(messageRange(id))).map((row) => row.message)
+    const summary = storedSummary({ ...stored, messages })
+    summary.messageRows = stored.messages ? 0 : stored.messageCount ?? messages.length
+    if (!stored.messages && (summary.messageRows !== messages.length ||
+        (stored.rootMessageId != null && !messages.length))) {
+      incomplete.add(id)
+    }
+    await summaries.put(summary)
+    indexed.set(id, summary)
+    rebuilt++
+  }
+  for (let offset = 0; offset < upgraded.length; offset += 64) {
+    await Promise.all(upgraded.slice(offset, offset + 64).map((row) => summaries.put(row)))
+  }
+  for (const id of owners) {
+    if (ids.has(id)) {
+      continue
+    }
+    // 即使标题和会话元数据均丢失，也按原 ID 保留每一条幸存消息。
+    const row = indexed.get(id)
+    const records = await messagesTable.getAll(messageRange(id))
+    const messages = records.map((record) => record.message)
+    const root = messages.find((m) => m.parentId === null)
+    const info = row ? toSessionSummary(row) : {
+      id, title: '', createdAt: messages[0].createdAt, updatedAt: messages[messages.length - 1].createdAt,
+    }
+    const recovered = { ...info, messages, rootMessageId: root?.id }
+    const expected = Math.max(row?.messageRows ?? 0, records[records.length - 1].position + 1)
+    if (expected !== messages.length) {
+      incomplete.add(id)
+    }
+    await sessions.put({ ...sessionMetadata(recovered), messageCount: expected })
+    const summary = storedSummary(recovered)
+    summary.messageRows = expected
+    if (row) {
+      summary.fileIds = [...new Set([...summary.fileIds, ...row.fileIds])]
+    } else {
+      summary.recoveredWithoutMetadata = true
+    }
+    await summaries.put(summary)
+    indexed.set(id, summary)
+    ids.add(id)
+    rebuilt++
+  }
+  const missing = new Set(rows.filter((row) => !ids.has(row.id) && !row.acknowledgedMissing).map((row) => row.id))
+  for (const row of indexed.values()) {
+    if (row.recoveredWithoutMetadata) {
+      missing.add(row.id)
+    }
+  }
+  for (const id of incomplete) {
+    missing.add(id)
+  }
+  return { ids, indexed, rebuilt, missing, owners, incomplete }
+}
+
+export const loadSessionIndex = async (): Promise<SessionIndex> => {
+  const db = await getDB()
+  const read = db.transaction(['sessionSummaries', 'sessions', 'messages'])
+  const [available, keys, total] = await Promise.all([
+    read.objectStore('sessionSummaries').getAll(), read.objectStore('sessions').getAllKeys(),
+    read.objectStore('messages').count(), read.done,
+  ])
+  // 老版本摘要没有行数，仍走按需加载。新写入的库只需一次总数查询，不扫描正文。
+  const expected = expectedRows(available)
+  if (expected === total && available.length === keys.length && available.every((row, i) => row.id === keys[i])) {
+    if (!keys.length) {
+      logInfo('storage', '摘要与会话正文均为空', { sessionCount: 0 })
+    }
+    return {
+      summaries: available.map(toSessionSummary),
+      missing: available.filter((row) => row.recoveredWithoutMetadata || row.incomplete).length,
+      missingIds: [],
+    }
+  }
+  const tx = db.transaction(['sessionSummaries', 'sessions', 'messages'], 'readwrite')
+  const [{ ids, indexed, rebuilt, missing }] = await Promise.all([
+    reconcileIndex(tx).catch((error) => { abortTransaction(tx); throw error }),
+    tx.done,
+  ])
+  logInfo('storage', '已核对会话索引', { sessionCount: ids.size, rebuilt, missing: missing.size })
+  return {
+    summaries: [...indexed.values()].filter((row) => ids.has(row.id)).map(toSessionSummary),
+    missing: missing.size,
+    missingIds: [...missing].filter((id) => !ids.has(id)),
+  }
+}
+
+export const loadSessionSummaries = async () => (await loadSessionIndex()).summaries
+
+/** 用户核对后只标记仍无正文的摘要，不删除标题、文件引用或原件。 */
+export const acknowledgeSessionIndex = async (expected: SessionSummary[]) => {
+  const tx = (await getDB()).transaction(['sessionSummaries', 'sessions', 'messages'], 'readwrite')
+  const [ok] = await Promise.all([
+    reconcileIndex(tx).then(async ({ ids, indexed, missing, incomplete }) => {
+      if (incomplete.size || ids.size !== expected.length || !expected.every((row) => ids.has(row.id))) {
+        return false
+      }
+      for (const id of missing) {
+        const row = indexed.get(id)
+        if (row?.recoveredWithoutMetadata && ids.has(id)) {
+          delete row.recoveredWithoutMetadata
+          await tx.objectStore('sessionSummaries').put(row)
+        } else if (row) {
+          await tx.objectStore('sessionSummaries').put({ ...row, acknowledgedMissing: true })
+        }
+      }
+      return true
+    }).catch((error) => { abortTransaction(tx); throw error }),
+    tx.done,
+  ])
+  return ok
+}
+
+export class IncompleteSessionError extends Error {
+  constructor() {
+    super('INCOMPLETE_SESSION')
+    this.name = 'IncompleteSessionError'
+  }
+}
+
+export const loadSession = async (id: string, onIncomplete?: () => void): Promise<Session | undefined> => {
+  const db = await getDB()
+  const tx = db.transaction(['sessions', 'messages'])
+  let damaged: SessionRecord | undefined
   const result = (async () => {
     const session = await tx.objectStore('sessions').get(id)
     if (!session) {
@@ -235,31 +415,116 @@ export const loadSession = async (id: string): Promise<Session | undefined> => {
     }
     const meta = { ...session }
     delete meta.revision
-    const messages = session.messages ??
-      (await tx.objectStore('messages').getAll(messageRange(id))).map(({ message }) => message)
+    delete meta.messageCount
+    const rows = session.messages ? [] : await tx.objectStore('messages').getAll(messageRange(id))
+    const messages = session.messages ?? rows.map(({ message }) => message)
+    // 旧记录没有 messageCount。残留的父子指针仍可用于识别部分缺尾或断链。
+    const ids = new Set(messages.map((m) => m.id))
+    if (
+      (session.messageCount !== undefined && session.messageCount !== messages.length) ||
+      (session.rootMessageId != null && !ids.has(session.rootMessageId)) ||
+      messages.some((m) => (m.parentId != null && !ids.has(m.parentId)) ||
+        (m.selectedChildId != null && !ids.has(m.selectedChildId))) ||
+      rows.some((row, position) => row.position !== position)
+    ) {
+      logError('storage', '会话消息行不完整', { expected: session.messageCount, received: messages.length })
+      damaged = session
+    }
     return { ...meta, messages }
   })()
   const [session] = await Promise.all([result, tx.done])
+  if (damaged) {
+    // 旧版没有计数，不能在下一次启动、合并或点击「已核对」时忘掉已确认的断链。
+    // 只标记仍是原版本的记录。写入失败也要允许用户导出其余消息。
+    try {
+      const mark = db.transaction(['sessions', 'sessionSummaries'], 'readwrite')
+      const original = damaged
+      await Promise.all([mark.done, (async () => {
+        const current = await mark.objectStore('sessions').get(id)
+        const index = mark.objectStore('sessionSummaries')
+        const row = await index.get(id)
+        if (row && !row.incomplete && current && current.revision === original.revision &&
+            current.updatedAt === original.updatedAt && current.messageCount === original.messageCount) {
+          await index.put({ ...row, incomplete: true })
+        }
+      })()])
+    } catch (error) {
+      reportStorageError('mark incomplete')(error)
+    }
+    if (!onIncomplete) {
+      throw new IncompleteSessionError()
+    }
+    onIncomplete()
+  }
   return session
 }
 
-export const saveSession = async (session: Session, files: StoredFile[] = []): Promise<void> => {
+export type SavedChanges = { revision: string; previousRevision?: string; positions?: number[] }
+
+export const saveSession = async (
+  session: Session, files: StoredFile[] = [], signal?: AbortSignal, trackChanges = true
+): Promise<SavedChanges> => {
   const summary = storedSummary(session)
-  const db = await getDB()
+  const opening = getDB()
+  const db = await opening
+  if (signal?.aborted) {
+    throw new DOMException('Cancelled', 'AbortError')
+  }
   const revision = createId()
-  const tx = db.transaction(['sessions', 'sessionSummaries', 'files', 'messages'], 'readwrite')
+  const changes: SavedChanges = { revision }
+  const tx = (() => {
+    try {
+      return db.transaction(['sessions', 'sessionSummaries', 'files', 'messages'], 'readwrite')
+    } catch (error) {
+      // A closed connection can reject transaction() before any close event arrives.
+      if (error instanceof Error && error.name === 'InvalidStateError' && dbPromise === opening) {
+        dbPromise = null
+        writtenMessages.clear()
+        db.close()
+        logError('storage', '创建保存事务时连接失效，已释放旧连接')
+        try {
+          connectionTerminatedHandler?.()
+        } catch (failure) {
+          logError('storage', '清理搜索缓存失败', errorSummary(failure))
+        }
+      }
+      throw error
+    }
+  })()
+  const cancel = () => abortTransaction(tx)
+  signal?.addEventListener('abort', cancel, { once: true })
   await Promise.all([
     (async () => {
       try {
         const sessions = tx.objectStore('sessions')
         const cached = writtenMessages.get(session.id)
-        const previous = cached && cached.revision === (await sessions.get(session.id))?.revision
-          ? cached.messages
-          : undefined
+        let previous: Message[] | undefined
+        const [priorSummary, stored, count] = await Promise.all([
+          tx.objectStore('sessionSummaries').get(session.id),
+          cached ? sessions.get(session.id) : undefined,
+          cached ? tx.objectStore('messages').count(messageRange(session.id)) : undefined,
+        ])
+        // 打开被找回的会话时，修正中断回复或改标题也会触发保存。核对标记只由用户清除。
+        if (priorSummary?.recoveredWithoutMetadata) {
+          summary.recoveredWithoutMetadata = true
+        }
+        if (cached) {
+          if (cached.revision === stored?.revision && count === cached.messages.length) {
+            previous = cached.messages
+          } else if (cached.revision === stored?.revision) {
+            logError('storage', '消息行数量异常，使用内存中的会话完整重写', {
+              expected: cached.messages.length, received: count,
+            })
+          }
+        }
         for (const file of files) {
           await tx.objectStore('files').put(file)
         }
-        await writeMessages(tx.objectStore('messages'), session, previous)
+        if (trackChanges && previous && cached) {
+          changes.previousRevision = cached.revision
+          changes.positions = []
+        }
+        await writeMessages(tx.objectStore('messages'), session, previous, changes.positions)
         await sessions.put({ ...sessionMetadata(session), revision })
         await tx.objectStore('sessionSummaries').put(summary)
       } catch (error) {
@@ -268,7 +533,7 @@ export const saveSession = async (session: Session, files: StoredFile[] = []): P
       }
     })(),
     tx.done,
-  ])
+  ]).finally(() => signal?.removeEventListener('abort', cancel))
   writtenMessages.set(session.id, { revision, messages: session.messages })
   if (writtenMessages.size > 16) {
     const oldest = writtenMessages.keys().next().value
@@ -276,6 +541,7 @@ export const saveSession = async (session: Session, files: StoredFile[] = []): P
       writtenMessages.delete(oldest)
     }
   }
+  return changes
 }
 
 /** 未打开的会话也可重命名，只读取该会话，原子更新详情和列表。 */
@@ -333,14 +599,29 @@ export const setSessionPinned = async (id: string, pinned: boolean): Promise<boo
 }
 
 /** 删除会话，仅清理已无会话引用的本地原件；远端文件不删。 */
-export const deleteSession = async (sessionId: string): Promise<void> => {
+export const deleteSession = async (
+  sessionId: string,
+  allow: (before: number, exists: boolean) => boolean = () => true
+): Promise<number | null> => {
   const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files', 'messages'], 'readwrite')
-  await Promise.all([
+  const [remaining] = await Promise.all([
     (async () => {
       try {
         const summaries = tx.objectStore('sessionSummaries')
-        const summary = await summaries.get(sessionId)
-        await tx.objectStore('sessions').delete(sessionId)
+        const sessions = tx.objectStore('sessions')
+        const [summary, exists, before, total] = await Promise.all([
+          summaries.get(sessionId), sessions.count(sessionId), sessions.count(), summaries.count(),
+        ])
+        const acknowledged = before < total
+          ? (await summaries.getAll()).filter((row) => row.acknowledgedMissing).length
+          : 0
+        if (before !== total - acknowledged || !!summary !== !!exists || !allow(before, !!exists)) {
+          return null
+        }
+        if (!exists) {
+          return before
+        }
+        await sessions.delete(sessionId)
         await tx.objectStore('messages').delete(messageRange(sessionId))
         await summaries.delete(sessionId)
         for (const id of summary?.fileIds ?? []) {
@@ -348,6 +629,7 @@ export const deleteSession = async (sessionId: string): Promise<void> => {
             await tx.objectStore('files').delete(id)
           }
         }
+        return before - 1
       } catch (error) {
         abortTransaction(tx)
         throw error
@@ -355,7 +637,10 @@ export const deleteSession = async (sessionId: string): Promise<void> => {
     })(),
     tx.done,
   ])
-  writtenMessages.delete(sessionId)
+  if (remaining !== null) {
+    writtenMessages.delete(sessionId)
+  }
+  return remaining
 }
 
 const putFiles = async (store: 'files' | 'filesStaging', files: StoredFile[]) => {
@@ -386,12 +671,16 @@ export const saveStagingFiles = (files: StoredFile[]): Promise<void> =>
   putFiles('filesStaging', files)
 
 /**
- * 导入完成后用暂存替换正式数据：同一事务中替换会话、摘要和原件，并清空暂存。
+ * 同一事务中合并或替换会话、摘要及原件，并清空暂存。
  * 逐条游标复制，同一时间只读取一条记录；事务失败时整体回滚，正式数据不变。
  */
-export const commitStaging = async (): Promise<SessionSummary[]> => {
-  logInfo('storage', '开始提交历史暂存')
-  const summaries: SessionSummary[] = []
+export const commitHistory = async (merge: boolean) => {
+  logInfo('storage', '开始提交历史暂存', { merge })
+  const summaries = new Map<string, SessionSummary>()
+  let missing = new Set<string>()
+  let owners = new Set<string>()
+  let added = 0
+  let files = 0
   const tx = (await getDB()).transaction(
     ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging', 'messages'],
     'readwrite'
@@ -399,8 +688,21 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
   const move = async (from: 'sessionsStaging' | 'filesStaging', to: 'sessions' | 'files') => {
     try {
       const target = tx.objectStore(to)
-      await target.clear()
-      if (to === 'sessions') {
+      if (!merge) {
+        await target.clear()
+      }
+      if (merge && to === 'sessions') {
+        const index = await reconcileIndex(tx)
+        const { ids, indexed } = index
+        missing = index.missing
+        owners = index.owners
+        for (const item of indexed.values()) {
+          if (ids.has(item.id)) {
+            summaries.set(item.id, toSessionSummary(item))
+          }
+        }
+      }
+      if (!merge && to === 'sessions') {
         await tx.objectStore('sessionSummaries').clear()
         await tx.objectStore('messages').clear()
       }
@@ -409,15 +711,34 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
         cursor;
         cursor = await cursor.continue()
       ) {
+        // 检查和写入处于同一事务。已有会话及原件优先，缺失的原件可单独补回。
+        if (merge && to === 'files' && await target.count(cursor.primaryKey)) {
+          continue
+        }
         if (to === 'sessions') {
           const session = cursor.value as Session
+          if (merge && owners.has(session.id)) {
+            continue
+          }
+          if (merge && summaries.has(session.id)) {
+            // 旧版本可能只有会话标题和根节点 ID，正文行已全部丢失。只有确实没有
+            // 任何本地消息、且原本并非空会话时才允许从归档补回，部分残存也不覆盖。
+            const stored = await tx.objectStore('sessions').get(session.id)
+            if (!stored || stored.messages || !session.messages.length ||
+                (!stored.messageCount && stored.rootMessageId == null)) {
+              continue
+            }
+          }
           await tx.objectStore('sessions').put(sessionMetadata(session))
           await writeMessages(tx.objectStore('messages'), session)
           const summary = storedSummary(session)
+          missing.delete(session.id)
           await tx.objectStore('sessionSummaries').put(summary)
-          summaries.push(toSessionSummary(summary))
+          summaries.set(session.id, toSessionSummary(summary))
+          added++
         } else {
           await tx.objectStore('files').put(cursor.value as StoredFile)
+          files++
         }
       }
       await tx.objectStore(from).clear()
@@ -430,9 +751,11 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
   await Promise.all([move('sessionsStaging', 'sessions'), move('filesStaging', 'files'), tx.done])
   // 直接返回本次提交的列表，调用方无需在替换成功后再发起可能失败的读取。
   writtenMessages.clear()
-  logInfo('storage', '历史暂存已提交', { sessions: summaries.length })
-  return summaries
+  logInfo('storage', '历史暂存已提交', { sessions: summaries.size, missing: missing.size, added, files })
+  return { summaries: [...summaries.values()], missing: missing.size, added, files }
 }
+
+export const commitStaging = async (merge = false) => (await commitHistory(merge)).summaries
 
 /** 一次事务里写的原件个数：几十 MB 的图片塞进同一个事务会拖长整个事务，也更容易失败。 */
 const FILE_BATCH = 8

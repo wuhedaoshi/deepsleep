@@ -20,11 +20,14 @@ import {
   BackupError,
   clearHistory,
   exportHistory,
+  exportRescue,
   importHistory,
   type ImportProgress,
+  type ImportResult,
 } from '../../services/chat/backup.js'
 import { useIsMobile } from '../../app/viewport.js'
-import { useChatStore } from '../../services/chat/store.js'
+import { acceptRecoveredHistory, restoreRecovery, useChatStore } from '../../services/chat/store.js'
+import { hasRecovery, listRecovery, RECOVERY_CHANGED, removeRecovery } from '../../services/chat/recovery.js'
 import { fetchBalance, formatBalance, type Balance } from '../../services/api/balance.js'
 import { regionCodes, getRegionName, provinces } from '../../services/location.js'
 import {
@@ -62,8 +65,21 @@ import { COMPACTION_POLICY, resolveWindow } from '../../services/chat/compaction
  * 桌面端为居中弹窗、左侧导航；移动端为底部弹层、导航横排在内容上方
  */
 export const SettingsDialog = () => {
-  const open = useSettingsDialog((state) => state.open)
-  return open ? <SettingsContent /> : null
+  const { open, instance } = useSettingsDialog()
+  const [retained, setRetained] = useState(false)
+  useEffect(() => {
+    if (open) {
+      setRetained(true)
+      return
+    }
+    // 退到后台时 WebView 可能不派发 animationend。
+    const timer = setTimeout(() => setRetained(false), 180)
+    return () => clearTimeout(timer)
+  }, [open])
+  if (!open && (!retained || window.matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+    return null
+  }
+  return <SettingsContent key={instance} exiting={!open} onExited={() => setRetained(false)} />
 }
 
 const sections: { value: SettingsSection; label: TranslationKey; icon: ReactNode }[] = [
@@ -76,7 +92,7 @@ const sections: { value: SettingsSection; label: TranslationKey; icon: ReactNode
   { value: 'experimental', label: 'settingsExperimental', icon: <IconSettingsOutline16 /> },
 ]
 
-const SettingsContent = () => {
+const SettingsContent = ({ exiting, onExited }: { exiting: boolean; onExited: () => void }) => {
   const t = useTranslate()
   const isMobile = useIsMobile()
   // 打开时按调用方指定的分组选中，之后在弹窗内切换
@@ -92,13 +108,17 @@ const SettingsContent = () => {
     <>
       <Modal
         title={t('settings')}
+        exiting={exiting}
+        onExited={onExited}
         closable
         className={styles.dialog}
         mainClassName={styles.dialogMain}
         ignoreButtonLongPress
         footer={<div className={styles.version}>{appVersionLine()}</div>}
         onClose={() => {
-          if (!historyDelete.busy) {
+          if (historyBusy || useChatStore.getState().importingHistory) {
+            showToast({ key: 'historyChangePending' })
+          } else {
             closeSettings()
           }
         }}
@@ -118,7 +138,7 @@ const SettingsContent = () => {
             </button>
           ))}
         </div>
-        <div role="tabpanel" className={styles.content}>
+        <div role="tabpanel" key={section} className={styles.content}>
           {section === 'general' ? (
             <>
               <ThemeSetting />
@@ -133,6 +153,8 @@ const SettingsContent = () => {
             <>
               <ApiKeyField editor={apiKeyEditor} />
               <BalanceSetting />
+              <RecoverySetting disabled={historyBusy} />
+              <ResumeBackupSetting disabled={historyBusy} />
               <ImportHistory historyImport={historyImport} disabled={historyBusy} />
               {historyImport.progress ? (
                 <ImportProgressBar progress={historyImport.progress} />
@@ -666,19 +688,21 @@ const ImportConfirm = ({
     <Modal
       title={t('historyImportConfirmTitle')}
       className={styles.importConfirm}
+      mainClassName={styles.importConfirmMain}
       onClose={historyImport.cancel}
       footer={
         <>
           <Button variant="outlined" size="m" autoFocus onClick={historyImport.cancel}>
             {t('cancel')}
           </Button>
-          <Button variant="dangerOutlined" size="m" onClick={() => void historyImport.confirm()}>
+          <Button variant={historyImport.merge ? 'primary' : 'dangerOutlined'} size="m" onClick={() => void historyImport.confirm()}>
             {t('historyImportConfirm')}
           </Button>
         </>
       }
     >
-      <div className={styles.importConfirmText}>{t('historyImportConfirmDescription')}</div>
+      <MergeToggle checked={historyImport.merge} onChange={historyImport.toggleMerge} />
+      <div className={styles.importConfirmText}>{t(historyImport.merge ? 'mergeHint' : 'historyImportConfirmDescription')}</div>
       <label className={styles.importConfirmToggle}>
         <input
           type="checkbox"
@@ -800,10 +824,128 @@ const RestoreProvidersToggle = ({ checked, onChange }: { checked: boolean; onCha
   )
 }
 
+const MergeToggle = ({ checked, onChange }: { checked: boolean; onChange: () => void }) => {
+  const t = useTranslate()
+  return (
+    <label className={styles.importConfirmToggle}>
+      <input type="checkbox" checked={checked} onChange={onChange} />
+      <span>{t('mergeHistory')}</span>
+    </label>
+  )
+}
+
+const ResumeBackupSetting = ({ disabled }: { disabled: boolean }) => {
+  const t = useTranslate()
+  const paused = useChatStore((state) => state.storageWarning && state.sessions.length > 0)
+  const [confirming, setConfirming] = useState(false)
+  if (!paused) {
+    return null
+  }
+  return <SettingCell
+    label={t('backupPaused')}
+    description={t('backupPausedHint')}
+    status={null}
+    action={<Button variant="outlined" size="s" disabled={disabled} onClick={() => {
+      if (!confirming) {
+        setConfirming(true)
+        return
+      }
+      setConfirming(false)
+      void acceptRecoveredHistory().catch(() => false).then((ok) => {
+        if (!ok) {
+          showToast({ key: 'rescueFailed' })
+        }
+      })
+    }}>{t(confirming ? 'acceptRecoveredConfirm' : 'acceptRecovered')}</Button>}
+  />
+}
+
+const RecoverySetting = ({ disabled }: { disabled: boolean }) => {
+  const t = useTranslate()
+  const [entries, setEntries] = useState(listRecovery)
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [deleting, setDeleting] = useState('')
+  const ready = useChatStore((state) => state.ready)
+  useEffect(() => {
+    const update = () => setEntries(listRecovery())
+    window.addEventListener(RECOVERY_CHANGED, update)
+    return () => window.removeEventListener(RECOVERY_CHANGED, update)
+  }, [])
+  const entry = entries.find((item) => item.name === name) ?? entries[0]
+  if (!hasRecovery() || !entry) {
+    return null
+  }
+  const run = async (action: 'export' | 'restore' | 'remove') => {
+    setBusy(true)
+    setDeleting('')
+    try {
+      if (action === 'restore') {
+        await restoreRecovery(entry, t('rescueTitle'))
+        closeSettings()
+        showToast({ key: 'rescueRestored' })
+      } else if (action === 'export') {
+        await exportRescue(entry)
+        showToast({ key: 'rescueExported' })
+      } else if (!removeRecovery(entry.name)) {
+        throw new Error('REMOVE_FAILED')
+      }
+    } catch {
+      showToast({ key: 'rescueFailed' })
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className={styles.recovery}>
+      <strong>{t('rescueTitle')}</strong>
+      <div>{t('rescueHint')}</div>
+      <select aria-label={t('rescueTitle')} value={entry.name} disabled={busy || disabled}
+        onChange={(event) => { setName(event.target.value); setDeleting('') }}>
+        {entries.map((item, index) => (
+          <option key={item.name} value={item.name}>
+            {index + 1}. {t(item.emergency ? 'rescueEmergency' : 'rescueRolling')} · {new Date(item.time).toLocaleString()} · {Math.ceil(item.bytes / 1024)} KB
+          </option>
+        ))}
+      </select>
+      <div className={styles.recoveryActions}>
+        <Button size="s" disabled={disabled || busy || !ready} onClick={() => void run('restore')}>{t('rescueRestore')}</Button>
+        <Button size="s" variant="outlined" disabled={disabled || busy} onClick={() => void run('export')}>{t('logSave')}</Button>
+        <Button size="s" variant="dangerOutlined" disabled={disabled || busy} onClick={() => {
+          if (deleting === entry.name) {
+            void run('remove')
+          } else {
+            setDeleting(entry.name)
+          }
+        }}>{t(deleting === entry.name ? 'rescueConfirmDelete' : 'delete')}</Button>
+      </div>
+    </div>
+  )
+}
+
+const mergedHistoryMessage = (result: ImportResult): TranslationMessage => ({
+  key: result.corruptFiles > 0 ? 'historyDamagedFiles' : result.files > 0 ? 'historyMergedFiles' : 'historyMerged',
+  params: { count: result.imported, skipped: result.skipped, files: result.corruptFiles || result.files },
+})
+
+const historyImportError = (error: unknown, fallback: TranslationKey): TranslationKey => {
+  if (error instanceof Error && error.message === 'UNSAVED_CHATS') {
+    return 'historyImportUnsaved'
+  }
+  if (error instanceof Error && error.message === 'HISTORY_BUSY') {
+    return 'historyImportBusy'
+  }
+  if (error instanceof BackupError && (error.key === 'backupUnsafeReplacement' || error.key === 'backupCorruptFiles')) {
+    return error.key
+  }
+  return fallback
+}
+
 const PrivateBackupSetting = ({ disabled }: { disabled: boolean }) => {
   const t = useTranslate()
   const enabled = useSettings((state) => state.autoBackupEnabled)
   const [restoring, setRestoring] = useState(false)
+  const [merge, setMerge] = useState(true)
   const [backups, setBackups] = useState(listPrivateBackups)
   const [selection, setSelection] = useState('')
   const [confirmation, setConfirmation] = useState<(typeof backups)[number] & { restoreProviders: boolean }>()
@@ -852,7 +994,10 @@ const PrivateBackupSetting = ({ disabled }: { disabled: boolean }) => {
             variant="outlined"
             size="m"
             disabled={disabled || restoring || !selected}
-            onClick={() => setConfirmation({ ...selected, restoreProviders: false })}
+            onClick={() => {
+              setMerge(true)
+              setConfirmation({ ...selected, restoreProviders: false })
+            }}
           >
             {t('privateBackupRestore')}
           </Button>
@@ -862,6 +1007,7 @@ const PrivateBackupSetting = ({ disabled }: { disabled: boolean }) => {
         <Modal
           title={t('privateBackupRestore')}
           className={styles.importConfirm}
+          mainClassName={styles.importConfirmMain}
           onClose={() => setConfirmation(undefined)}
           footer={
             <>
@@ -874,9 +1020,11 @@ const PrivateBackupSetting = ({ disabled }: { disabled: boolean }) => {
                 onClick={() => {
                   setConfirmation(undefined)
                   setRestoring(true)
-                  void restorePrivateBackup(confirmation.name, confirmation.restoreProviders).then(
-                    () => showToast({ key: 'privateBackupRestored' }),
-                    () => showToast({ key: 'privateBackupFailed' })
+                  void restorePrivateBackup(confirmation.name, confirmation.restoreProviders, merge).then(
+                    (result) => showToast(merge
+                      ? mergedHistoryMessage(result)
+                      : { key: 'privateBackupRestored' }),
+                    (error) => showToast({ key: historyImportError(error, 'privateBackupFailed'), type: 'error' })
                   ).finally(() => setRestoring(false))
                 }}
               >
@@ -885,8 +1033,9 @@ const PrivateBackupSetting = ({ disabled }: { disabled: boolean }) => {
             </>
           }
         >
+          <MergeToggle checked={merge} onChange={() => setMerge(!merge)} />
           <div className={styles.importConfirmText}>
-            {t('privateBackupConfirm', { date: new Date(confirmation.timestamp).toLocaleString() })}
+            {merge ? t('mergeHint') : t('privateBackupConfirm', { date: new Date(confirmation.timestamp).toLocaleString() })}
           </div>
           <RestoreProvidersToggle
             checked={confirmation.restoreProviders}
@@ -935,6 +1084,7 @@ const useHistoryImport = () => {
   const [includeAttachments, setIncludeAttachments] = useState(false)
   /** 恢复服务商分配会改变后续请求的接收方，必须由用户显式勾选。 */
   const [restoreProviders, setRestoreProviders] = useState(false)
+  const [merge, setMerge] = useState(true)
   const [busy, setBusy] = useState(false)
   const [progress, setProgress] = useState<ImportProgress | null>(null)
   const [status, setStatus] = useState<Status>(null)
@@ -945,6 +1095,7 @@ const useHistoryImport = () => {
     setStatus(null)
     setIncludeAttachments(next.size <= ATTACHMENT_SIZE_LIMIT_MB * 1024 * 1024)
     setRestoreProviders(false)
+    setMerge(true)
     setFile(next)
   }
 
@@ -957,9 +1108,11 @@ const useHistoryImport = () => {
     setBusy(true)
     setStatus(null)
     try {
-      const result = await importHistory(file, { includeAttachments, restoreProviders }, setProgress)
+      const result = await importHistory(file, { includeAttachments, restoreProviders, merge }, setProgress)
       setStatus(
-        result.skipped > 0
+        merge && (result.skipped > 0 || result.corruptFiles > 0 || result.files > 0)
+          ? mergedHistoryMessage(result)
+          : result.skipped > 0
           ? {
               key: 'historyImportedWithSkipped',
               params: { count: result.imported, skipped: result.skipped },
@@ -969,8 +1122,8 @@ const useHistoryImport = () => {
               params: { count: result.imported },
             }
       )
-    } catch {
-      setStatus({ key: 'historyImportFailed', error: true })
+    } catch (error) {
+      setStatus({ key: historyImportError(error, 'historyImportFailed'), error: true })
     } finally {
       importing.current = false
       setBusy(false)
@@ -987,6 +1140,8 @@ const useHistoryImport = () => {
     toggleAttachments: () => setIncludeAttachments((value) => !value),
     restoreProviders,
     toggleRestoreProviders: () => setRestoreProviders((value) => !value),
+    merge,
+    toggleMerge: () => setMerge((value) => !value),
     select,
     cancel: () => setFile(null),
     confirm,
@@ -1153,9 +1308,13 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
     setStatus(null)
     try {
       const outcome = await exportHistory()
+      const partial = (outcome.incomplete || outcome.missing) ? {
+        key: 'historyPartialExport' as const,
+        params: { count: outcome.incomplete ?? 0, missing: outcome.missing ?? 0, path: outcome.path ?? outcome.name },
+      } : null
       if (outcome.path !== undefined) {
         // APK：原生桥已经把 ZIP 写到用户选的位置，不需要（也做不到）走下载。
-        setStatus({ key: 'historyExportedTo', params: { path: outcome.path } })
+        setStatus(partial ?? { key: 'historyExportedTo', params: { path: outcome.path } })
         return
       }
       if (outcome.blob === undefined) {
@@ -1166,6 +1325,7 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
       link.href = url
       link.download = outcome.name
       link.click()
+      setStatus(partial)
       setTimeout(() => URL.revokeObjectURL(url), 10_000)
     } catch (error) {
       // 导出失败在 APK 里没有别的观测手段：这行会经 onConsoleMessage 进 logcat。

@@ -18,6 +18,19 @@
   color: var(--dsw-alias-label-primary);
 }
 
+@container chat-area (max-height: 330px) {
+  .header {
+    height: 44px;
+    padding-block: 0;
+  }
+}
+
+@container chat-area (max-height: 188px) {
+  .header {
+    display: none;
+  }
+}
+
 /* 顶栏右侧操作组：搜索 + 新对话 */
 .actions {
   display: flex;

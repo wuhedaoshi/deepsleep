@@ -36,10 +36,10 @@ final class BlankScreenGuard {
         /** 写一行日志——必须进日志文件，否则等于没记 */
         void log(String line);
     }
-    /** 非白判定：像素亮度低于这个值算「有内容」 */
+    /** 仅用于统计非白比例，深色背景也属于非白像素。 */
     private static final int CONTENT_LEVEL = 240;
 
-    /** 最近一次采样窗口内 WebView 的 onDraw 次数：0 说明系统压根没让它画 */
+    /** 最近一次采样窗口内监听到的 onDraw 次数。 */
     private int drawCount = 0;
     private boolean drawListenerAttached = false;
 
@@ -66,13 +66,6 @@ final class BlankScreenGuard {
     }
 
     /**
-     * 采样一次并记录。
-     *
-     * 只读取两类数字：屏幕三块区域的「非白像素比例」与 WebView 自绘的「非白像素比例」。
-     * 两者都不足以单独判定白屏，所以这里不做任何结论，只把读数写进日志，
-     * 由人工（或以后有可靠判据时）判断。
-     */
-    /**
      * 取消所有待执行的采样回调。
      *
      * 曾经没有这个方法：probe() 的 1.2 秒延迟回调会在 Activity 销毁后照常触发，
@@ -94,7 +87,7 @@ final class BlankScreenGuard {
             web.getViewTreeObserver().addOnDrawListener(onDrawListener);
             drawListenerAttached = true;
         } catch (Throwable error) {
-            host.log("draw-listener 挂载失败: " + error);
+            host.log("draw-listener 挂载失败: " + error.getClass().getSimpleName());
         }
     }
 
@@ -135,7 +128,7 @@ final class BlankScreenGuard {
                         int frames = drawCount;
                         drawCount = 0;
                         host.log("probe(" + reason + "): 文本 " + textLength + " 字"
-                                + "，绘制次数 " + frames + (frames == 0 ? "（系统没让它画）" : "")
+                                + "，绘制次数 " + frames
                                 + "，屏幕非白 " + (captureFailed ? "抓取失败" : nonWhitePermille + "‰")
                                 + "，自绘非白 " + viewPermille + "‰");
                     }
@@ -155,7 +148,7 @@ final class BlankScreenGuard {
                     public void onReceiveValue(String value) {
                         int length = 0;
                         try {
-                            length = Integer.parseInt(value.replaceAll("[^0-9]", ""));
+                            length = value == null ? 0 : Integer.parseInt(value.replaceAll("[^0-9]", ""));
                         } catch (NumberFormatException ignored) {
                             // 页面还没就绪
                         }
@@ -164,7 +157,7 @@ final class BlankScreenGuard {
                 });
     }
 
-    /** 抓整个窗口并缩到 64 宽再统计：三点采样太稀疏，会漏掉欢迎页那种大片留白 */
+    /** 整个 WebView 区域直接采样到小位图，避免在故障时增加额外内存压力。 */
     private void sampleScreen(final SampleCallback callback) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             callback.onSample(0, true);
@@ -181,7 +174,7 @@ final class BlankScreenGuard {
         int height = Math.max(1, web.getHeight());
         final Bitmap shot;
         try {
-            shot = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            shot = DiagnosticSnapshot.sampleBitmap(width, height, 192);
         } catch (Throwable error) {
             // 低内存时这里可能直接 OOM：不能让整个应用跟着崩
             busy.set(false);
@@ -202,14 +195,9 @@ final class BlankScreenGuard {
                             }
                             int permille = 0;
                             boolean failed = copyResult != PixelCopy.SUCCESS;
-                            Bitmap small = null;
                             try {
                                 if (!failed) {
-                                    int smallHeight = Math.max(1,
-                                            64 * shot.getHeight() / Math.max(1, shot.getWidth()));
-                                    // 低内存时这里也可能 OOM：异步回调里抛出去会直接崩应用
-                                    small = Bitmap.createScaledBitmap(shot, 64, smallHeight, true);
-                                    int[] counts = countContent(small);
+                                    int[] counts = countContent(shot);
                                     permille = counts[1] == 0 ? 0 : counts[0] * 1000 / counts[1];
                                 }
                             } catch (Throwable error) {
@@ -217,9 +205,6 @@ final class BlankScreenGuard {
                                 permille = 0;
                                 host.log("probe: 采样失败 " + error.getClass().getSimpleName());
                             } finally {
-                                if (small != null) {
-                                    small.recycle();
-                                }
                                 shot.recycle();
                                 if (failed) {
                                     busy.set(false);
@@ -238,7 +223,7 @@ final class BlankScreenGuard {
         }
     }
 
-    /** 把 WebView 画进 Bitmap，返回「有内容像素」的千分比；失败返回 -1 */
+    /** 把 WebView 画进 Bitmap，返回非白像素千分比，失败返回 -1。 */
     private int drawProbePermille() {
         int width = web.getWidth();
         int height = web.getHeight();
@@ -265,7 +250,7 @@ final class BlankScreenGuard {
         }
     }
 
-    /** 返回 [有内容像素数, 采样总数] */
+    /** 返回 [非白像素数, 采样总数] */
     private static int[] countContent(Bitmap bitmap) {
         int content = 0;
         int sampled = 0;

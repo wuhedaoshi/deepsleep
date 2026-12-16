@@ -19,10 +19,10 @@ export const SessionItem = memo(function SessionItem({
 }: {
   session: SessionSummary
   active: boolean
-  onDelete: () => void
+  onDelete: (session: SessionSummary) => void
   selecting?: boolean
   selected?: boolean
-  onToggle?: () => void
+  onToggle?: (id: string) => void
 }) {
   const t = useTranslate()
   const [editing, setEditing] = useState(false)
@@ -37,6 +37,7 @@ export const SessionItem = memo(function SessionItem({
     }
     return (
       <input
+        data-session={session.id}
         className={styles.renameInput}
         defaultValue={displayTitle}
         autoFocus
@@ -58,7 +59,7 @@ export const SessionItem = memo(function SessionItem({
       className={clsx(styles.item, active && styles.active, selecting && styles.selecting)}
       onClick={() => {
         if (selecting) {
-          onToggle?.()
+          onToggle?.(session.id)
           return
         }
         selectSession(session.id)
@@ -90,7 +91,7 @@ export const SessionItem = memo(function SessionItem({
               label: t('delete'),
               icon: <IconTrashOutline16 />,
               danger: true,
-              onSelect: onDelete,
+              onSelect: () => onDelete(session),
             },
           ]}
         >

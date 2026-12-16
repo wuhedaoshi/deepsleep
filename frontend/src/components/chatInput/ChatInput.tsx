@@ -120,7 +120,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
     }
     const error = addDraftFiles(sessionId, files, useSettings.getState().apiKey ?? '', diag)
     if (error) {
-      logError('upload', '附件未被接受', { key: error.key, params: error.params })
+      logError('upload', '附件未被接受', { key: error.key })
       showToast(error)
     }
   }

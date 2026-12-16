@@ -11,7 +11,7 @@ import type {
 import { CitationLink } from '../search/CitationLink.js'
 import { CodeBlock } from './CodeBlock.js'
 import { ImageAsLink, Link } from './Link.js'
-import { InlineMath, MathBlock } from './MathFormula.js'
+import { InlineMath, MathBlock, MathStreamingContext } from './MathFormula.js'
 
 const Html = memo(function Html({ value }: { value: string }) {
   if (/^<br\s*\/?>$/i.test(value)) {
@@ -42,6 +42,23 @@ const List = memo(function List({ node, loading }: { node: ListNode; loading: bo
   )
 })
 
+const TableRow = memo(function TableRow({
+  row, columnCount,
+}: { row: TableNode['children'][number]; columnCount: number }) {
+  return (
+    <tr>
+      {row.children.map((cell, index) => (
+        <td key={index}>
+          <MarkdownPhrasingContent nodes={cell.children} />
+        </td>
+      ))}
+      {Array.from({ length: columnCount - row.children.length }, (_, index) => (
+        <td key={`ptd_${index}`} />
+      ))}
+    </tr>
+  )
+})
+
 const Table = memo(function Table({ node }: { node: TableNode }) {
   const columnCount = node.children[0]?.children.length
   return (
@@ -62,24 +79,9 @@ const Table = memo(function Table({ node }: { node: TableNode }) {
         ) : null}
         {node.children[1] ? (
           <tbody>
-            {node.children.slice(1).map((row, rowIndex) => {
-              const curColumnCount = row.children.length || 0
-              return (
-                <tr key={rowIndex}>
-                  {row.children.map((cell, cellIndex) => {
-                    return (
-                      <td key={cellIndex}>
-                        <MarkdownPhrasingContent nodes={cell.children} />
-                      </td>
-                    )
-                  })}
-                  {/* 补齐到列数 */}
-                  {Array.from({ length: columnCount - curColumnCount }).map((_, idx) => (
-                    <td key={`ptd_${idx}`} />
-                  ))}
-                </tr>
-              )
-            })}
+            {node.children.slice(1).map((row, index) => (
+              <TableRow key={index} row={row} columnCount={columnCount} />
+            ))}
           </tbody>
         ) : null}
       </table>
@@ -236,10 +238,12 @@ export const MarkdownAstRenderer = memo(function MarkdownAstRenderer({
     () => (
       <div className={clsx('ds-markdown', className)}>
         {/* 解析器在根节点下产出块级内容。 */}
-        <MarkdownBlockContentOrDefinitionContent
-          nodes={ast.children as Array<BlockContent | DefinitionContent>}
-          loading={loading}
-        />
+        <MathStreamingContext.Provider value={loading}>
+          <MarkdownBlockContentOrDefinitionContent
+            nodes={ast.children as Array<BlockContent | DefinitionContent>}
+            loading={loading}
+          />
+        </MathStreamingContext.Provider>
       </div>
     ),
     [className, ast.children, loading]

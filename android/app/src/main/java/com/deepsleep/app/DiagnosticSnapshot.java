@@ -41,7 +41,7 @@ final class DiagnosticSnapshot {
     private final WebView web;
     private final Sink sink;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    /** 像素统计放到后台：1080x2175 的数百万次 getPixel 放在主线程会卡帧 */
+    /** 缩略位图的像素统计放在后台执行。 */
     private static final java.util.concurrent.ExecutorService STATS =
             java.util.concurrent.Executors.newSingleThreadExecutor();
     /** 同一时刻只允许一个抓屏在飞，避免连续采样叠加内存峰值 */
@@ -75,7 +75,6 @@ final class DiagnosticSnapshot {
     private long pageFinishedAt = 0;
     private long commitVisibleAt = 0;
     private String rendererGone = "";
-    private String lastUrl = "";
 
     DiagnosticSnapshot(Activity activity, WebView web, Sink sink) {
         this.activity = activity;
@@ -111,9 +110,8 @@ final class DiagnosticSnapshot {
         }
     }
 
-    void notePageFinished(String url) {
+    void notePageFinished() {
         pageFinishedAt = System.currentTimeMillis();
-        lastUrl = url;
     }
 
     /** 供 WebViewClient.onPageCommitVisible 调用 */
@@ -189,7 +187,6 @@ final class DiagnosticSnapshot {
                 .append(" pageFinishedAgoMs=").append(pageFinishedAt == 0 ? -1 : System.currentTimeMillis() - pageFinishedAt)
                 .append(" commitVisibleAgoMs=").append(commitVisibleAt == 0 ? -1 : System.currentTimeMillis() - commitVisibleAt)
                 .append(" renderer=").append(rendererGone.isEmpty() ? "ok" : rendererGone)
-                .append(" url=").append(lastUrl)
                 .append('\n');
 
         sink.write(out.toString());
@@ -244,8 +241,7 @@ final class DiagnosticSnapshot {
         }
     }
 
-    /** WebView 自绘到 Bitmap 的非白千分比：证明「视图本身有内容」 */
-    /** WebView 自绘到 Bitmap 的非白千分比：证明「视图本身有没有内容」。统计走后台线程。 */
+    /** WebView 软件绘制的非白千分比。读数本身不能证明画面是否正常。 */
     private void measureViewDraw(final String reason) {
         int width = web.getWidth();
         int height = web.getHeight();
@@ -270,9 +266,7 @@ final class DiagnosticSnapshot {
             @Override
             public void run() {
                 try {
-                    int permille = nonWhitePermille(bitmap);
-                    sink.write("[snap] ⑤ 自绘: 非白 " + permille + "‰"
-                            + (permille < 5 ? "（视图本身画不出内容）" : "（视图有内容）"));
+                    sink.write("[snap] ⑤ 自绘: 非白 " + nonWhitePermille(bitmap) + "‰");
                 } finally {
                     bitmap.recycle();
                 }
@@ -280,7 +274,14 @@ final class DiagnosticSnapshot {
         });
     }
 
-    /** 抓窗口真实像素：证明「屏幕上有什么」。限流 + 统计走后台。 */
+    // PixelCopy 直接缩放至目标尺寸。无需先在主线程分配一整屏的 ARGB 位图。
+    static Bitmap sampleBitmap(int width, int height, int maxEdge) {
+        float scale = Math.min(1f, maxEdge / (float) Math.max(1, Math.max(width, height)));
+        return Bitmap.createBitmap(Math.max(1, Math.round(width * scale)),
+                Math.max(1, Math.round(height * scale)), Bitmap.Config.ARGB_8888);
+    }
+
+    /** 采样窗口像素。限流，统计走后台。 */
     private void measureScreen(final String reason) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             sink.write("[snap] ⑥ 屏幕: PixelCopy 需要 Android 8+");
@@ -291,6 +292,10 @@ final class DiagnosticSnapshot {
 
     @android.annotation.TargetApi(Build.VERSION_CODES.O)
     private void measureWindowPixels(final String reason) {
+        if (!web.isAttachedToWindow() || web.getWidth() <= 0 || web.getHeight() <= 0) {
+            sink.write("[snap] ⑥ 屏幕: 窗口未就绪，无法采样");
+            return;
+        }
         if (!capturing.compareAndSet(false, true)) {
             sink.write("[snap] ⑥ 屏幕: 上一次抓屏未结束，跳过（避免内存峰值）");
             return;
@@ -301,7 +306,7 @@ final class DiagnosticSnapshot {
         int height = Math.max(1, web.getHeight());
         final Bitmap shot;
         try {
-            shot = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            shot = sampleBitmap(width, height, 192);
         } catch (Throwable error) {
             capturing.set(false);
             sink.write("[snap] ⑥ 屏幕: 分配失败 " + error.getClass().getSimpleName());
@@ -323,13 +328,7 @@ final class DiagnosticSnapshot {
                                                     + "（不能据此判白）");
                                             return;
                                         }
-                                        int smallHeight = Math.max(1,
-                                                64 * shot.getHeight() / Math.max(1, shot.getWidth()));
-                                        Bitmap small = Bitmap.createScaledBitmap(shot, 64, smallHeight, true);
-                                        int permille = nonWhitePermille(small);
-                                        small.recycle();
-                                        sink.write("[snap] ⑥ 屏幕: 非白 " + permille + "‰"
-                                                + (permille < 5 ? "（屏幕没有内容）" : "（屏幕有内容）"));
+                                        sink.write("[snap] ⑥ 窗口: 非白 " + nonWhitePermille(shot) + "‰");
                                     } finally {
                                         shot.recycle();
                                         capturing.set(false);
@@ -372,8 +371,12 @@ final class DiagnosticSnapshot {
                 + "var t=(el.textContent||'').trim();if(t.length<2||t.length>60)continue;"
                 + "var r=el.getBoundingClientRect();"
                 + "if(r.width<40||r.height<10)continue;"
-                + "if(r.top<0||r.bottom>window.innerHeight)continue;"
+                + "if(r.top<0||r.bottom>window.innerHeight||r.left<0||r.right>window.innerWidth)continue;"
+                // 收起的侧栏仍在 DOM 中。只采样当前可见且未被弹窗或遮罩覆盖的元素。
+                + "if(el.closest('[inert],[aria-hidden=true]'))continue;"
                 + "var c=getComputedStyle(el);if(c.visibility!=='visible'||c.display==='none')continue;"
+                + "var hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);"
+                + "if(!hit||!el.contains(hit))continue;"
                 + "return {x:Math.round(r.left),y:Math.round(r.top),w:Math.round(r.width),h:Math.round(r.height),tag:el.tagName.toLowerCase()};}"
                 + "return null;})()"
                 + "})}catch(e){return '" + "{\"err\":\"probe\"}" + "'}})()";
@@ -390,15 +393,6 @@ final class DiagnosticSnapshot {
         });
     }
 
-    /**
-     * 量「DOM 说有字的那块区域」到底有没有墨。
-     *
-     * 为什么需要它：欢迎页几乎全白，全屏非白千分比在「正常渲染」与「整片没画」之间
-     * 给出的是同一量级（7‰ vs 0‰），根本区分不了。这里改为按 DOM 给的矩形去抓像素，
-     * 报出该区域的最小亮度与标准差：
-     *   - 有字 → 标准差不小、最小亮度远低于 250
-     *   - 没画 → 整块接近纯白，标准差趋近 0
-     */
     /** evaluateJavascript 回的是「带引号的 JSON 字符串」，要先解包再当对象解析 */
     private static String unwrapJsString(String value) {
         if (value == null) {
@@ -420,11 +414,8 @@ final class DiagnosticSnapshot {
     }
 
     /**
-     * 量「DOM 说有字的那块区域」到底有没有墨。
-     *
-     * 欢迎页几乎全白，全屏非白千分比在「正常渲染」与「整片没画」之间是同一量级（7‰ vs 0‰），
-     * 区分不了。这里按 DOM 给的矩形抓像素，报该区域的最小亮度与标准差：
-     * 有字 → 标准差不小；没画 → 整块接近纯白。
+     * 按 DOM 的文字区域采样，记录亮度的最小值、平均值和标准差。
+     * 不同主题的背景不同，需结合视图状态和页面布局判断。
      */
     private void measureLandmark(String pageJson) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || pageJson == null) {
@@ -448,22 +439,29 @@ final class DiagnosticSnapshot {
             float scaleY = web.getHeight() / (float) Math.max(1, root.optDouble("vh", web.getHeight()));
             int[] location = new int[2];
             web.getLocationInWindow(location);
-            int x = location[0] + Math.round((float) landmark.optDouble("x") * scaleX);
-            int y = location[1] + Math.round((float) landmark.optDouble("y") * scaleY);
-            int w = Math.max(4, Math.round((float) landmark.optDouble("w") * scaleX));
-            int h = Math.max(4, Math.round((float) landmark.optDouble("h") * scaleY));
+            int left = Math.round((float) landmark.optDouble("x") * scaleX);
+            int top = Math.round((float) landmark.optDouble("y") * scaleY);
+            int w = Math.min(web.getWidth() - left, Math.round((float) landmark.optDouble("w") * scaleX));
+            int h = Math.min(web.getHeight() - top, Math.round((float) landmark.optDouble("h") * scaleY));
+            if (!web.isAttachedToWindow() || left < 0 || top < 0 || w < 4 || h < 4) {
+                sink.write("[snap] ⑧ 地标: 区域已不可见");
+                return;
+            }
+            int x = location[0] + left;
+            int y = location[1] + top;
             tag = landmark.optString("tag", "?");
             final String label = tag;
             final int boxW = w;
             final int boxH = h;
             final Bitmap shot;
             try {
-                shot = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                shot = sampleBitmap(w, h, 384);
             } catch (Throwable error) {
                 sink.write("[snap] ⑧ 地标(" + tag + "): 分配失败 " + error.getClass().getSimpleName());
                 return;
             }
-            PixelCopy.request(activity.getWindow(),
+            try {
+                PixelCopy.request(activity.getWindow(),
                     new android.graphics.Rect(x, y, x + w, y + h), shot,
                     new PixelCopy.OnPixelCopyFinishedListener() {
                         @Override
@@ -502,9 +500,8 @@ final class DiagnosticSnapshot {
                                         double variance = Math.max(0, sumSq / (double) count - mean * mean);
                                         int std = (int) Math.round(Math.sqrt(variance));
                                         sink.write("[snap] ⑧ 地标(" + label + " " + boxW + "x" + boxH + ")"
-                                                + ": minLum=" + min + " std=" + std
-                                                + (min >= 250 && std <= 2
-                                                        ? "（该区域纯白 → 这块没画出来）" : "（有墨）"));
+                                                + ": minLum=" + min + " mean=" + Math.round(mean)
+                                                + " std=" + std);
                                     } finally {
                                         shot.recycle();
                                     }
@@ -512,6 +509,10 @@ final class DiagnosticSnapshot {
                             });
                         }
                     }, handler);
+            } catch (RuntimeException error) {
+                shot.recycle();
+                sink.write("[snap] ⑧ 地标(" + tag + "): 采样失败 " + error.getClass().getSimpleName());
+            }
         } catch (Exception error) {
             sink.write("[snap] ⑧ 地标(" + tag + "): 解析失败 " + error.getClass().getSimpleName());
         }

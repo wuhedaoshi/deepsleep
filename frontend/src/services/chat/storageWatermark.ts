@@ -20,13 +20,13 @@ export const inspectStorage = (count: number): boolean => {
     const port = Number(globalThis.location?.port)
     const changedPort = Number.isInteger(previous.port) && previous.port > 0 &&
       port > 0 && previous.port !== port
-    const unexpectedEmpty = count === 0 && previous.count > 0 && previous.action !== 'clear'
-    if (changedPort || unexpectedEmpty) {
+    const lostSessions = count < previous.count && previous.action !== 'clear'
+    if (changedPort || lostSessions) {
       logError('storage', '本地历史完整性检查异常', {
-        count, previousCount: previous.count, changedPort, unexpectedEmpty,
+        count, previousCount: previous.count, changedPort, unexpectedEmpty: count === 0,
       })
     }
-    return changedPort || unexpectedEmpty
+    return changedPort || lostSessions
   } catch {
     return false
   }

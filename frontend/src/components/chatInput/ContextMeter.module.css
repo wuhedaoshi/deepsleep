@@ -63,3 +63,23 @@
 .text {
   white-space: nowrap;
 }
+
+/* 窄屏留出两个模式开关的完整触控区，保留进度圆环、按钮名称与压缩详情入口。 */
+@media (max-width: 414px) {
+  .meter {
+    width: 34px;
+    height: 34px;
+    justify-content: center;
+    padding: 0;
+    margin: 0;
+  }
+
+  .ring {
+    width: 18px;
+    height: 18px;
+  }
+
+  .text {
+    display: none;
+  }
+}

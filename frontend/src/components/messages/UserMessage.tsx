@@ -1,6 +1,7 @@
 import { useTranslate } from '../../i18n/index.js'
 import clsx from 'clsx'
-import { memo, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useContext, useLayoutEffect, useRef, useState } from 'react'
+import { ReadingContext } from './scrollContext.js'
 import { useIsMobile } from '../../app/viewport.js'
 import { IconEditOutline16 } from '../base/icons.js'
 import { editMessage, retryUpload } from '../../services/chat/store.js'
@@ -39,6 +40,9 @@ export const UserMessage = memo(function UserMessage({
   onSelectVersion: SelectMessageVersion
 }) {
   const t = useTranslate()
+  const { jump } = useContext(ReadingContext)
+  const keyword = jump?.messageId === message.id ? jump.keyword : undefined
+  const hit = keyword ? message.content.toLowerCase().indexOf(keyword.toLowerCase()) : -1
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(message.content)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -115,7 +119,17 @@ export const UserMessage = memo(function UserMessage({
         </div>
       ) : (
         <>
-          {message.content ? <div className={styles.bubble}>{message.content}</div> : null}
+          {message.content ? (
+            <div className={styles.bubble}>
+              {keyword && hit >= 0 ? (
+                <>
+                  {message.content.slice(0, hit)}
+                  <mark data-search-hit>{message.content.slice(hit, hit + keyword.length)}</mark>
+                  {message.content.slice(hit + keyword.length)}
+                </>
+              ) : message.content}
+            </div>
+          ) : null}
           <div className={styles.bottom}>
             <div className={clsx(styles.actions, isLast && styles.alwaysShow)}>
               {message.content ? <CopyButton text={message.content} /> : null}

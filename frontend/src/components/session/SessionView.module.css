@@ -59,6 +59,12 @@
   user-select: none;
 }
 
+@container chat-area (max-height: 330px) {
+  .caveat {
+    display: none;
+  }
+}
+
 @media not all and (min-width: 768px) {
   .inputContainer {
     position: relative;

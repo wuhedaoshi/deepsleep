@@ -13,18 +13,27 @@ const TIME_CONSUMING_RATE = 2
  */
 export const useThrottleMarkdownRender = (content: string, enable: boolean) => {
   // 首次渲染从挂载时开始计时
-  const startRef = useRef(performance.now())
+  const startRef = useRef<number | null>(performance.now())
   const updatableAtRef = useRef(0)
   const [output, setOutput] = useState(content)
-
-  useEffect(() => {
-    const now = performance.now()
-    updatableAtRef.current =
-      now + Math.min(MAX_WAIT, (now - startRef.current) * TIME_CONSUMING_RATE)
-  }, [output])
+  // 流结束时最后一批字可能还在节流队列里。续写复用同一组件，必须从完整正文开始。
+  if (!enable && output !== content) {
+    setOutput(content)
+  }
 
   useEffect(() => {
     if (!enable) {
+      startRef.current = null
+      updatableAtRef.current = 0
+      return
+    }
+    const now = performance.now()
+    updatableAtRef.current =
+      now + Math.min(MAX_WAIT, (now - (startRef.current ?? now)) * TIME_CONSUMING_RATE)
+  }, [output, enable])
+
+  useEffect(() => {
+    if (!enable || output === content) {
       return
     }
     const update = () => {
@@ -38,7 +47,7 @@ export const useThrottleMarkdownRender = (content: string, enable: boolean) => {
     }
     const timer = setTimeout(update, delay)
     return () => clearTimeout(timer)
-  }, [content, enable])
+  }, [content, enable, output])
 
   return enable ? output : content
 }

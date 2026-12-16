@@ -21,14 +21,18 @@
   bottom: 0;
   z-index: 61;
   padding: 8px 12px calc(12px + env(safe-area-inset-bottom));
-  background: var(--surface-primary, #fff);
+  background: var(--dsw-alias-bg-layer-2);
   border-radius: 20px 20px 0 0;
   box-shadow: 0 -8px 30px rgba(0, 0, 0, 0.12);
   transform: translateY(100%);
-  transition: transform var(--panel-motion-duration) var(--panel-motion-ease);
+  visibility: hidden;
+  transition: transform var(--panel-motion-duration) var(--panel-motion-ease),
+              visibility 0s var(--panel-motion-duration);
 }
 
 .sheetOpen {
+  visibility: visible;
+  transition-delay: 0s;
   transform: translateY(0);
 }
 

@@ -7,7 +7,11 @@
 }
 
 .mainPushed {
-  transform: translateX(min(300px, 78vw));
+  transform: translateX(var(--drawer-width));
+}
+
+.mainPushed,
+.main[data-dragging] {
   border-top-left-radius: 16px;
   border-bottom-left-radius: 16px;
   box-shadow: -10px 0 30px rgba(0, 0, 0, 0.14);
@@ -20,6 +24,7 @@
   flex-direction: column;
   flex: 1;
   min-width: 0;
+  background-color: var(--dsw-alias-bg-base);
   transition: transform var(--panel-motion-duration) var(--panel-motion-ease);
   /* 不要常驻 will-change：它会把主内容永久提升成合成层，
      部分 Android WebView 在 onStop → onResume 之后不再重绘这一层，屏幕就整片白（DOM 完全正常）。 */
@@ -50,6 +55,15 @@
   flex-direction: column;
 }
 
+/* 短暂的本地读取不闪出加载文案，失败提示及重试按钮立即显示。 */
+.loadingLabel {
+  animation: loading-enter 120ms ease-out 150ms backwards;
+}
+
+@keyframes loading-enter {
+  from { opacity: 0; }
+}
+
 .loadingState {
   display: flex;
   flex: 1;
@@ -64,6 +78,11 @@
 }
 
 @media not all and (min-width: 768px) {
+  .content {
+    /* 键盘和存储提示占用空间后，输入区按实际剩余高度调整。 */
+    container: chat-area / size;
+  }
+
   .frame {
     position: fixed;
     top: var(--app-viewport-top, 0px);

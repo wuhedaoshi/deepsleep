@@ -4,14 +4,15 @@ import { Button } from '../base/Button.js'
 import { useIsMobile } from '../../app/viewport.js'
 import {
   buildMessageVersions,
-  getVisibleMessages,
+  getStreamBase,
+  getVisiblePositions,
   type MessageVersions,
 } from '../../services/chat/branches.js'
 import { selectMessageVersion, useChatStore } from '../../services/chat/store.js'
 import type { Session } from '../../services/chat/types.js'
 import { closeSearchPanel } from '../search/searchPanelState.js'
 import { AssistantMessage } from './AssistantMessage.js'
-import { ScrollToBottomContext } from './scrollContext.js'
+import { ReadingContext, ScrollToBottomContext } from './scrollContext.js'
 import { UserMessage } from './UserMessage.js'
 import type { Message } from '../../services/chat/types.js'
 
@@ -19,8 +20,7 @@ import type { Message } from '../../services/chat/types.js'
  * 会话共用可重试的附件上传失败入口，覆盖当前提问与历史消息中的附件。
  * 点击后按失败的回答重新补传附件并请求。
  */
-const getUploadRetryId = (messages: Message[], streaming: boolean) => {
-  const last = messages.at(-1)
+const getUploadRetryId = (last: Message | undefined, streaming: boolean) => {
   return !streaming &&
     last?.role === 'assistant' &&
     last.status === 'error' &&
@@ -53,29 +53,36 @@ export const MessageList = ({
   const scrollTopRef = useRef(0)
   const restoreScrollRef = useRef<{ messageId: string; top: number } | null>(null)
   const pageScroll = useRef<'top' | 'bottom' | null>(null)
-  const messages = useMemo(() => getVisibleMessages(session), [session])
+  const base = getStreamBase(session)
+  const positions = useMemo(() => getVisiblePositions(base), [base])
+  const length = positions.length
+  const last = session.messages[positions[length - 1]]
   const jump = useChatStore((state) => state.messageJump)
+  const reading = useMemo(() => ({
+    following: () => stickyRef.current,
+    jump: jump?.sessionId === session.id ? jump : null,
+  }), [jump, session.id])
   const handledJump = useRef<typeof jump>(null)
-  const latestId = messages.at(-1)?.id
-  const targetIndex = jump?.sessionId === session.id
-    ? messages.findIndex((message) => message.id === jump.messageId)
-    : -1
-  const targetId = messages[targetIndex]?.id
-  const jumpEnd = targetIndex < 0 ? null : Math.min(messages.length, targetIndex + MESSAGE_PAGE_SIZE / 2 + 1)
+  const latestId = last?.id
+  const targetIndex = useMemo(() => jump?.sessionId === base.id
+    ? positions.findIndex((index) => base.messages[index].id === jump.messageId)
+    : -1, [jump, base, positions])
+  const targetId = session.messages[positions[targetIndex]]?.id
+  const jumpEnd = targetIndex < 0 ? null : Math.min(length, targetIndex + MESSAGE_PAGE_SIZE / 2 + 1)
   // 搜索跳转要等目标进入可见分支后才定位；版本切换用 restoreScrollRef 标记待定位的消息。
   // 两者都要保证目标所在页被渲染出来，不能被 latestId 变化重置回最新一页。
   const jumpPending =
     jump?.sessionId === session.id && targetIndex >= 0 && handledJump.current !== jump
   const anchorId = restoreScrollRef.current?.messageId
-  const anchorIndex = anchorId ? messages.findIndex((message) => message.id === anchorId) : -1
+  const anchorIndex = anchorId ? positions.findIndex((i) => session.messages[i].id === anchorId) : -1
   const focusIndex = jumpPending ? targetIndex : anchorIndex
   const focusEnd =
-    focusIndex < 0 ? null : Math.min(messages.length, focusIndex + MESSAGE_PAGE_SIZE / 2 + 1)
+    focusIndex < 0 ? null : Math.min(length, focusIndex + MESSAGE_PAGE_SIZE / 2 + 1)
   const [page, setPage] = useState(() => ({ jump, latestId, end: jumpEnd }))
   if (page.jump !== jump || page.latestId !== latestId) {
     setPage({ jump, latestId, end: focusIndex >= 0 ? focusEnd : null })
   }
-  let pageEnd = Math.min(messages.length, page.end ?? messages.length)
+  let pageEnd = Math.min(length, page.end ?? length)
   let pageStart = Math.max(0, pageEnd - MESSAGE_PAGE_SIZE)
   // 目标稍后才出现在可见分支（jump 与 latestId 都没再变化）时也要把它的那一页翻出来。
   if (
@@ -84,16 +91,16 @@ export const MessageList = ({
     page.end !== focusEnd
   ) {
     setPage({ jump, latestId, end: focusEnd })
-    pageEnd = Math.min(messages.length, focusEnd ?? messages.length)
+    pageEnd = Math.min(length, focusEnd ?? length)
     pageStart = Math.max(0, pageEnd - MESSAGE_PAGE_SIZE)
   }
-  const pageMessages = messages.slice(pageStart, pageEnd)
+  const pageMessages = positions.slice(pageStart, pageEnd).map((index) => session.messages[index])
   const [previousVersions, setPreviousVersions] = useState(() =>
     buildMessageVersions(session, new Map())
   )
   const versions = useMemo(
-    () => buildMessageVersions(session, previousVersions),
-    [session, previousVersions]
+    () => buildMessageVersions(base, previousVersions),
+    [base, previousVersions]
   )
   if (versions !== previousVersions) {
     setPreviousVersions(versions)
@@ -157,7 +164,8 @@ export const MessageList = ({
     }
     handledJump.current = jump
     stickyRef.current = false
-    scroll.scrollTop += target.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 20
+    const match = target.querySelector<HTMLElement>('[data-search-hit]') ?? target
+    scroll.scrollTop += match.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 20
     scrollTopRef.current = scroll.scrollTop
     if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       target.animate(
@@ -210,15 +218,16 @@ export const MessageList = ({
   const showPage = (end: number, edge: 'top' | 'bottom') => {
     pageScroll.current = edge
     restoreScrollRef.current = null
-    setPage({ jump, latestId, end: end >= messages.length ? null : end })
+    setPage({ jump, latestId, end: end >= length ? null : end })
   }
 
-  const lastIndex = messages.length - 1
-  const uploadRetryId = getUploadRetryId(messages, streaming)
+  const lastIndex = length - 1
+  const uploadRetryId = getUploadRetryId(last, streaming)
   return (
     <ScrollToBottomContext.Provider value={scrollToBottom}>
       <div ref={isMobile ? undefined : scrollRef} className={styles.container}>
         <div ref={isMobile ? scrollRef : undefined} className={styles.scroll}>
+          <ReadingContext.Provider value={reading}>
           <div ref={contentRef} className={styles.column}>
             {pageStart > 0 && (
               <div className={styles.pageControl}>
@@ -258,7 +267,7 @@ export const MessageList = ({
                 />
               )
             })}
-            {pageEnd < messages.length && (
+            {pageEnd < length && (
               <div className={styles.pageControl}>
                 <Button
                   variant="outlined"
@@ -270,13 +279,14 @@ export const MessageList = ({
                 <Button
                   variant="outlined"
                   size="s"
-                  onClick={() => showPage(messages.length, 'bottom')}
+                  onClick={() => showPage(length, 'bottom')}
                 >
                   {t('historyPageLatest')}
                 </Button>
               </div>
             )}
           </div>
+          </ReadingContext.Provider>
         </div>
         {footer}
       </div>

@@ -82,6 +82,8 @@ export type ArchiveRef = {
   path: string
   /** 正文明文字节数，用来排导入顺序与算进度 */
   bytes: number
+  /** 旧归档可以不提供消息数。 */
+  messageCount?: number
   attachmentBytes: number
   attachmentCount: number
   /** 索引里记录的标题与置顶；索引缺失时为空串 / false，正文解析后以正文为准 */
@@ -171,7 +173,7 @@ export class HistoryArchive {
   private readonly indexMeta: IndexMeta
   private readonly scannedSessionIds: ReadonlySet<string>
   private readonly localAttachmentMap: ReadonlyMap<string, string> | null
-  private readonly localAttachmentMapInvalid: boolean
+  readonly localAttachmentMapInvalid: boolean
   private localValidation: Promise<void> | null = null
 
   /** 归档的索引与附件表由 `openHistoryArchive` 提供；不要直接 new 出一个半成品。 */
@@ -192,6 +194,16 @@ export class HistoryArchive {
     this.scannedSessionIds = meta.scannedSessionIds
     this.localAttachmentMap = meta.localAttachmentMap
     this.localAttachmentMapInvalid = meta.localAttachmentMapInvalid
+  }
+
+  /** 清单可引用 ZIP 中缺失的正文。这些会话不在 refs 中，需单独报告。 */
+  get missingSessions(): number {
+    return this.indexMeta.entries.reduce((n, entry) => n + (this.scannedSessionIds.has(entry.id) ? 0 : 1), 0)
+  }
+
+  get invalidIndex(): boolean {
+    const meta = this.indexMeta
+    return meta.present && (!meta.isArray || meta.duplicateIds > 0 || meta.invalidEntries > 0)
   }
 
   /** 归档里该会话有原件的附件；没有原件的附件只留元数据。 */
@@ -293,6 +305,10 @@ export class HistoryArchive {
     const claimedPaths = new Set<string>()
     const claimedBy = new Map<string, string>()
 
+    if (this.localAttachmentMapInvalid) {
+      // 新格式的映射已损坏时，不再用文件名前缀猜测归属。
+      return report
+    }
     const localMap = this.summary.format === 'local' ? this.localAttachmentMap : null
     if (localMap !== null) {
       // 新本地快照：映射是权威来源，精确到 (sessionId,fileId)，不再走前缀猜测。
@@ -402,14 +418,9 @@ export class HistoryArchive {
    * 新快照的映射只列出实际写出的原件，未列出的是本来就只有元数据的附件；
    * 旧快照没有映射，无法区分，仍按“应有原件”处理。
    */
-  expectsAttachment(sessionId: string, fileId: string): boolean {
-    if (this.summary.format !== 'local') {
-      return true
-    }
-    return (
-      this.localAttachmentMap === null ||
-      this.localAttachmentMap.has(`${sessionId}/${fileId}`)
-    )
+  expectsAttachment(sessionId: string, fileId: string, strict: boolean): boolean {
+    return this.localAttachmentMapInvalid ||
+      (this.localAttachmentMap?.has(`${sessionId}/${fileId}`) ?? strict)
   }
 
   /** 会话正文的 MIME 建议值：按归档内的原始文件名推，取不到时为空串。 */
@@ -425,6 +436,12 @@ export class HistoryArchive {
   /** 会话正文 → 本地 `Session`。 */
   async sessionOf(ref: ArchiveRef, localSnapshot = false) {
     const raw = await this.readSession(ref)
+    // 以原始消息数组核对索引，转换器会处理分支，不能改用当前可见消息数。
+    const json = object(raw)
+    if (!json || json.id !== ref.id || !Array.isArray(json.messages) ||
+        (ref.messageCount !== undefined && json.messages.length < ref.messageCount)) {
+      throw new BackupError('backupIncomplete')
+    }
     // 先按 export_path 绑定附件 id，再转换：mimeTypeOf(fileId) 依赖这次绑定
     this.bindFiles(ref.id, raw)
     const session = sessionFromArchive(raw, this.summary.format, this.mimeTypeOf(ref.id))
@@ -603,7 +620,7 @@ export class HistoryArchive {
       const bytes = await this.zip.read(attachment.path, false)
       return new Blob([bytes], { type: attachment.mimeType })
     } catch (error) {
-      if (error instanceof ZipError) {
+      if (error instanceof ZipError && (error.code === 'corrupt' || error.code === 'noEntry')) {
         return undefined
       }
       throw error
@@ -664,7 +681,7 @@ const scanEntries = (zip: ZipArchive): Scan => {
 /** 把 `chat_session_index.json` 与 JSON entry 合并成导入清单：索引提供顺序与置顶，entry 提供大小。 */
 const buildRefs = (
   scan: Scan,
-  index: readonly { id: string; title: string; pinned: boolean; updatedAt: number }[]
+  index: readonly IndexEntry[]
 ): ArchiveRef[] => {
   const jsonEntries = scan.sessions
   const totals = new Map<string, { bytes: number; count: number }>()
@@ -687,6 +704,7 @@ const buildRefs = (
       id: entry.id,
       path: json.path,
       bytes: json.size,
+      messageCount: entry.messageCount,
       attachmentBytes: total?.bytes ?? 0,
       attachmentCount: total?.count ?? 0,
       title: entry.title,
@@ -735,8 +753,7 @@ const readVersion = (manifest: Json): { format: ArchiveFormat; version: number }
 }
 
 /**
- * 读取本地快照根部的附件映射。普通导入遇到坏映射仍可回退旧规则（这里只返回 invalid 标记），
- * 严格恢复再依据标记拒绝。映射值必须是条目名字符串。
+ * 无映射的旧包仍可按文件名绑定。坏映射只能抢救正文，读源 I/O 错误必须中止整次导入。
  */
 const readLocalAttachmentMap = async (
   zip: ZipArchive
@@ -745,23 +762,28 @@ const readLocalAttachmentMap = async (
     return { map: null, invalid: false }
   }
   try {
-    const parsed: unknown = JSON.parse(
-      new TextDecoder('utf-8').decode(await zip.read(LOCAL_ATTACHMENTS_MAP))
-    )
+    const parsed = decodeJson(await zip.read(LOCAL_ATTACHMENTS_MAP))
     const json = object(parsed)
     if (json === null) {
       return { map: null, invalid: true }
     }
     const map = new Map<string, string>()
+    const paths = new Set<string>()
     for (const [key, value] of Object.entries(json)) {
-      if (key === '' || typeof value !== 'string' || value === '') {
+      const slash = key.indexOf('/')
+      if (slash <= 0 || slash === key.length - 1 || typeof value !== 'string' ||
+          parseAttachmentPath(value)?.sessionId !== key.slice(0, slash) || paths.has(value.normalize('NFC'))) {
         return { map: null, invalid: true }
       }
+      paths.add(value.normalize('NFC'))
       map.set(key, value)
     }
     return { map, invalid: false }
-  } catch {
-    return { map: null, invalid: true }
+  } catch (error) {
+    if (error instanceof BackupError || (error instanceof ZipError && error.code === 'corrupt')) {
+      return { map: null, invalid: true }
+    }
+    throw error
   }
 }
 

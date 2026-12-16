@@ -4,13 +4,31 @@ import { useSettings, type ThemePreference } from '../services/settings.js'
 export type Theme = 'light' | 'dark'
 
 const query = window.matchMedia('(prefers-color-scheme: dark)')
+const themeEvent = 'deepsleep-theme-change'
+type AppearanceBridge = {
+  isSystemDark?: () => boolean
+  setWebThemeDark?: (dark: boolean) => void
+  setThemePreference?: (value: string) => void
+}
+const bridge = () => (window as { __deepsleepNative?: AppearanceBridge }).__deepsleepNative
 
 const subscribeOsTheme = (listener: () => void) => {
   query.addEventListener('change', listener)
-  return () => query.removeEventListener('change', listener)
+  window.addEventListener(themeEvent, listener)
+  return () => {
+    query.removeEventListener('change', listener)
+    window.removeEventListener(themeEvent, listener)
+  }
 }
 
-const getOsTheme = (): Theme => (query.matches ? 'dark' : 'light')
+const getOsTheme = (): Theme => {
+  try {
+    // 某些 WebView 的媒体查询取宿主 Activity 的浅色主题，实际系统仍在夜间模式。
+    return (bridge()?.isSystemDark?.() ?? query.matches) ? 'dark' : 'light'
+  } catch {
+    return query.matches ? 'dark' : 'light'
+  }
+}
 
 const resolveTheme = (preference: ThemePreference, osTheme: Theme): Theme =>
   preference === 'system' ? osTheme : preference
@@ -41,23 +59,30 @@ const applyTheme = (theme: Theme) => {
     body.removeAttribute('data-ds-dark-theme')
   }
   document.documentElement.style.colorScheme = theme
-  const native = (window as Window & {
-    __deepsleepNative?: { setWebThemeDark?: (dark: boolean) => void }
-  }).__deepsleepNative
-  native?.setWebThemeDark?.(theme === 'dark')
-  // 首次背景色同步在样式表加载完成后执行，适配 WebKit 的 defer 脚本执行顺序。
-  if (document.readyState === 'complete') {
-    syncPageBackground()
+  try {
+    bridge()?.setWebThemeDark?.(theme === 'dark')
+  } catch {
+    // 原生桥失效时仍需完成页面换色。
   }
-  setTimeout(() => {
-    body.classList.remove('change-theme')
-  }, 0)
+  // 强制读取换色后的样式，再恢复过渡，避免同一帧里出现深浅两套颜色。
+  syncPageBackground()
+  body.classList.remove('change-theme')
 }
 
 let appliedTheme: Theme | null = null
+let appliedPreference: ThemePreference | null = null
 
 const syncTheme = () => {
-  const theme = resolveTheme(useSettings.getState().themePreference, getOsTheme())
+  const preference = useSettings.getState().themePreference
+  if (preference !== appliedPreference) {
+    appliedPreference = preference
+    try {
+      bridge()?.setThemePreference?.(preference)
+    } catch {
+      // 旧版原生壳只支持同步当前颜色。
+    }
+  }
+  const theme = resolveTheme(preference, getOsTheme())
   if (theme !== appliedTheme) {
     appliedTheme = theme
     applyTheme(theme)
@@ -71,5 +96,10 @@ export const setupTheme = () => {
     window.addEventListener('load', syncPageBackground, { once: true })
   }
   query.addEventListener('change', syncTheme)
-  useSettings.subscribe(syncTheme)
+  window.addEventListener(themeEvent, syncTheme)
+  useSettings.subscribe((current, previous) => {
+    if (current.themePreference !== previous.themePreference) {
+      syncTheme()
+    }
+  })
 }

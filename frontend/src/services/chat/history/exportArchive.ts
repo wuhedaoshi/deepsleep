@@ -22,7 +22,7 @@ const FORMAT_VERSION = 3
 const SLICE = 1 << 20
 
 export type ExportSource = {
-  sessions: AsyncIterable<Session>
+  sessions: AsyncIterable<Session & { rescueOriginal?: Session }>
   localSnapshot?: boolean
   providerSnapshot?: unknown
   /** 读附件原件；返回 undefined 表示本地没有原件，导出里就不带这个文件 */
@@ -652,6 +652,16 @@ export const exportArchiveTo = async (source: ExportSource, sink: ChunkSink): Pr
   const localAttachments: Record<string, string> = {}
   const usedLocalPaths = new Set<string>()
   for await (const session of source.sessions) {
+    // 手动导出损坏的对话时另存未改动的残余记录，常规索引仍使用可读的 v3 格式。
+    if (session.rescueOriginal && !source.localSnapshot) {
+      requireSessionId(session.id)
+      entryCount += 1
+      totalBytes += JSON.stringify(session.rescueOriginal).length
+      if (entryCount + 2 > MAX_ENTRIES || totalBytes > MAX_TOTAL_BYTES) {
+        throw new BackupError('backupTooLarge')
+      }
+      await addJson(`deepsleep_recovery/${session.id}.json`, session.rescueOriginal)
+    }
     const { json, files } = source.localSnapshot
       ? {
           json: session,

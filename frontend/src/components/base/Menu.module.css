@@ -3,6 +3,7 @@
 }
 
 .menu {
+  animation: menu-enter 120ms ease-out;
   position: fixed;
   z-index: 900;
   box-sizing: border-box;
@@ -14,6 +15,10 @@
     0 0 1px rgba(0, 0, 0, 0.2),
     0 0 4px rgba(0, 0, 0, 0.02),
     0 12px 32px rgba(0, 0, 0, 0.08);
+}
+
+@keyframes menu-enter {
+  from { opacity: 0; transform: translateY(-3px); }
 }
 
 .option {

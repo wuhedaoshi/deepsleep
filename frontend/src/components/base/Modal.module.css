@@ -2,6 +2,7 @@
   --overlay-opacity: 0.36;
   position: fixed;
   inset: 0;
+  max-height: 100%;
   z-index: 1000;
   display: flex;
   align-items: center;
@@ -63,6 +64,31 @@
   color: var(--dsw-alias-label-secondary);
 }
 
+.overlay[data-ds-inset] > .content,
+.overlay[data-ds-tight] > .content {
+  max-height: 100%;
+}
+
+.overlay[data-ds-tight] > .content {
+  padding-block: 6px;
+}
+
+.overlay[data-ds-tight] .header {
+  margin-bottom: 2px;
+}
+
+.overlay[data-ds-inset] .main,
+.overlay[data-ds-tight] .main {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.overlay[data-ds-tight] .footer {
+  flex-shrink: 0;
+  margin-top: 6px;
+}
+
 .footer {
   display: flex;
   justify-content: flex-end;
@@ -72,6 +98,17 @@
 
 @keyframes modal-enter {
   from {
+    opacity: 0;
+  }
+}
+
+.overlay.exiting {
+  pointer-events: none;
+  animation: modal-exit 120ms ease-in both;
+}
+
+@keyframes modal-exit {
+  to {
     opacity: 0;
   }
 }

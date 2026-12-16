@@ -85,3 +85,86 @@ export function toMdAst(
   simplify(ast)
   return ast
 }
+
+type ParseOptions = Parameters<typeof toMdAst>[1]
+type Point = NonNullable<MdAstNode['position']>['start']
+
+// 一条回复只缓存上一帧的 AST。GFM 的表格行独立解析，保留已经换行的部分，
+// 用原表头、未结束的末行和新内容再次调用同一解析器。其他 Markdown 仍走全文解析。
+function appendTable(previous: Root, input: string, options: ParseOptions): Root | undefined {
+  let index = previous.children.length - 1
+  while (previous.children[index]?.type === 'paragraph') {
+    index--
+  }
+  const table = previous.children[index]
+  if (table?.type !== 'table' || table.children.length < 12 || !table.position || !previous.position) {
+    return
+  }
+  const start = table.position.start
+  const first = table.children[1].position?.start
+  const last = table.children[table.children.length - 1].position?.start
+  // 只接受顶层、显式竖线的常规表格。引用定义可能改变已显示的链接，必须重算全文。
+  if (
+    start.column !== 1 || start.offset == null ||
+    first?.column !== 1 || first.offset == null || first.line !== start.line + 2 ||
+    last?.column !== 1 || last.offset == null ||
+    input[start.offset] !== '|' || input[first.offset] !== '|' || input[last.offset] !== '|' ||
+    input.includes('[') || /[`$\\<]/.test(input.slice(start.offset))
+  ) {
+    return
+  }
+
+  const header = input.slice(start.offset, first.offset)
+  const tail = toMdAst(header + input.slice(last.offset), options)
+  const next = tail.children[0]
+  if (next?.type !== 'table' || next.children.length < 2 || !next.position || !tail.position) {
+    return
+  }
+
+  // 把本轮新节点的位置从临时输入换算回原文，已提交的节点保持不可变。
+  const offset = last.offset - header.length
+  const lines = last.line - 3
+  const point = (p: Point): Point => ({
+    ...p, line: p.line + lines, offset: p.offset == null ? undefined : p.offset + offset,
+  })
+  const relocate = (node: Nodes) => {
+    if (node.position) {
+      node.position = { start: point(node.position.start), end: point(node.position.end) }
+    }
+    if ('children' in node) {
+      node.children.forEach(relocate)
+    }
+  }
+  const rows = next.children.slice(1)
+  const after = tail.children.slice(1)
+  rows.forEach(relocate)
+  after.forEach(relocate)
+  return {
+    ...previous,
+    position: { start: previous.position.start, end: point(tail.position.end) },
+    children: [
+      ...previous.children.slice(0, index),
+      {
+        ...table,
+        position: { start, end: point(next.position.end) },
+        children: [...table.children.slice(0, -1), ...rows],
+      },
+      ...after,
+    ],
+  }
+}
+
+export function createMarkdownParser(options: ParseOptions) {
+  let previous: { input: string; ast: Root } | undefined
+  return (input: string) => {
+    if (previous?.input === input) {
+      return previous.ast
+    }
+    const updated = previous && input.startsWith(previous.input)
+      ? appendTable(previous.ast, input, options)
+      : undefined
+    const ast = updated ?? toMdAst(input, options)
+    previous = { input, ast }
+    return ast
+  }
+}

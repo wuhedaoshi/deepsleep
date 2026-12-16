@@ -11,6 +11,7 @@ import './app/global.css'
 // 兜底先装：后面任何一步抛错都能进日志，而不是只留一片白屏
 installLogHandlers()
 markBootStart()
+setupTheme()
 
 const root = createRoot(document.getElementById('root') as HTMLElement)
 
@@ -23,7 +24,6 @@ if (shouldShowRecovery()) {
   logEnvironmentOnce()
   logSettingsPresence('启动时')
   ensureKatex()
-  setupTheme()
   root.render(
     <ErrorBoundary>
       <App />

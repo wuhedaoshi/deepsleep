@@ -26,8 +26,8 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
       summary: errorSummary(error),
       frames: (error.stack ?? '')
         .split('\n')
-        .filter((line) => line.includes('/src/'))
-        .map((line) => line.trim().replace(/^at\s+/, '').slice(0, 80))
+        .map((line) => line.match(/\/src\/[\w./-]+:\d+:\d+/)?.[0])
+        .filter(Boolean)
         .slice(0, 5),
       component: (info.componentStack ?? '').split('\n')[1]?.trim().slice(0, 60) ?? '',
     })

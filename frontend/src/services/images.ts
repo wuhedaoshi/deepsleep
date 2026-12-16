@@ -10,7 +10,7 @@
  * （省流量也省视觉 token）。解码失败时抛 ImageConvertError，由调用方决定怎么降级。
  */
 
-import { logInfo } from './log.js'
+import { errorSummary, logInfo } from './log.js'
 
 /** 服务端明确支持的两种图片格式 */
 const SUPPORTED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png'])
@@ -105,7 +105,7 @@ const loadDrawable = async (blob: Blob): Promise<Drawable> => {
       logInfo('upload', '解码路径: createImageBitmap 失败，退回 <img>', {
         mime: blob.type,
         bytes: blob.size,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorSummary(error),
       })
     }
   }

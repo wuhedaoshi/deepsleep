@@ -34,7 +34,8 @@ export const SearchOverlay = ({
   const t = useTranslate()
   const inputRef = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState('')
-  const [hits, setHits] = useState<SearchHit[]>([])
+  const [result, setResult] = useState<{ keyword: string; hits: SearchHit[] }>()
+  const hits = result?.keyword === query.trim() ? result.hits : undefined
   const pendingFocus = useRef(false)
   const onClosedRef = useRef(onClosed)
   useEffect(() => {
@@ -74,27 +75,28 @@ export const SearchOverlay = ({
 
   useEffect(() => {
     if (!open) {
-      setQuery('')
-      setHits([])
+      if (!closing) {
+        setQuery('')
+        setResult(undefined)
+      }
       return
     }
     const keyword = query.trim()
     if (!keyword) {
-      setHits([])
+      setResult(undefined)
       return
     }
     let current = true
-    setHits([])
     const timer = setTimeout(() => {
       void searchConversations(keyword).then(
         (results) => {
           if (current) {
-            setHits(results)
+            setResult({ keyword, hits: results })
           }
         },
         () => {
           if (current) {
-            setHits([])
+            setResult({ keyword, hits: [] })
           }
         }
       )
@@ -103,7 +105,7 @@ export const SearchOverlay = ({
       current = false
       clearTimeout(timer)
     }
-  }, [query, open])
+  }, [query, open, closing])
 
   // 挂到 body：抽屉本身带 transform，fixed 定位会被限制在抽屉里，只盖住半屏。
   return createPortal(
@@ -149,8 +151,8 @@ export const SearchOverlay = ({
           />
         </div>
       </div>
-      <div className={styles.results}>
-        {query.trim() === '' ? null : hits.length === 0 ? (
+      <div className={styles.results} aria-busy={!!query.trim() && !hits}>
+        {!hits ? null : hits.length === 0 ? (
           <div className={styles.empty}>{t('searchNoResult')}</div>
         ) : (
           hits.map((hit) => (
@@ -160,7 +162,7 @@ export const SearchOverlay = ({
               className={styles.hit}
               tabIndex={open ? 0 : -1}
               onClick={() => {
-                selectSession(hit.id, hit.messageId)
+                selectSession(hit.id, hit.messageId, query.trim())
                 onClose(true)
               }}
             >

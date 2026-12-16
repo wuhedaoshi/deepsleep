@@ -61,6 +61,43 @@ const ZIP64_MARK = 0xffffffff
 /** 单次读取的压缩字节数。1 MiB 在手机上约 1 ms，够摊薄 slice 的固定开销又不占堆。 */
 const WINDOW = 1 << 20
 
+// Android 文件选择器的每次小范围读取都可能跨进程。按页复用临近的条目头和短正文，
+// 最多保留 4 × 256 KiB，图片和大段压缩数据仍按原窗口逐块读取。
+const cachePickerReads = (file: File): ZipSource => {
+  const pageSize = 256 * 1024
+  const pages = new Map<number, Promise<ArrayBuffer>>()
+  return {
+    size: file.size,
+    slice(start, end) {
+      const base = Math.floor(start / pageSize) * pageSize
+      const limit = Math.min(base + pageSize, file.size)
+      if (end > limit || start < 0) {
+        return file.slice(start, end)
+      }
+      return {
+        async arrayBuffer() {
+          let page = pages.get(base)
+          if (!page) {
+            if (pages.size >= 4) {
+              const oldest = pages.keys().next()
+              if (!oldest.done) {
+                pages.delete(oldest.value)
+              }
+            }
+            page = file.slice(base, limit).arrayBuffer()
+            pages.set(base, page)
+          }
+          const data = await page
+          if (data.byteLength !== limit - base) {
+            throw new ZipError('truncated')
+          }
+          return data.slice(start - base, end - base)
+        },
+      }
+    },
+  }
+}
+
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256)
   for (let index = 0; index < 256; index += 1) {
@@ -149,6 +186,9 @@ export class ZipArchive {
   static async open(source: ZipSource, createInflate?: CreateInflate): Promise<ZipArchive> {
     if (source.size < 22) {
       throw new ZipError('notZip', 'shorter than an empty archive')
+    }
+    if (typeof File !== 'undefined' && source instanceof File) {
+      source = cachePickerReads(source)
     }
     const tailStart = Math.max(0, source.size - 22 - MAX_COMMENT)
     const tail = new Uint8Array(await source.slice(tailStart, source.size).arrayBuffer())
@@ -242,16 +282,13 @@ export class ZipArchive {
       offset += chunk.length
     }
     const entry = this.require(name)
-    if (verify && (crc32([joined]) ^ 0xffffffff) >>> 0 !== entry.crc32) {
+    if (verify && (joined.byteLength !== entry.size || (crc32([joined]) ^ 0xffffffff) >>> 0 !== entry.crc32)) {
       throw new ZipError('corrupt', `crc mismatch for ${name}`)
     }
     return joined
   }
 
-  /**
-   * store（不压缩）条目直接切成 Blob：图片都是 method 0，这样 300 MB 原件不必经过 JS 堆。
-   * 来源不支持 `sliceBlob` 或条目是 deflate 时返回 `undefined`，由调用方退回读字节。
-   */
+  /** 分段校验并固化已读字节。Android 的文件选择器切片可能无法写进 IndexedDB。 */
   async verifiedBlob(name: string, type: string): Promise<Blob> {
     const entry = this.require(name)
     const parts: Blob[] = []
@@ -311,7 +348,11 @@ export class ZipArchive {
       let cursor = start
       while (cursor < end) {
         const next = Math.min(cursor + WINDOW, end)
-        yield new Uint8Array(await this.source.slice(cursor, next).arrayBuffer())
+        const bytes = new Uint8Array(await this.source.slice(cursor, next).arrayBuffer())
+        if (bytes.length !== next - cursor) {
+          throw new ZipError('truncated', name)
+        }
+        yield bytes
         cursor = next
       }
       return
@@ -327,7 +368,7 @@ export class ZipArchive {
     while (cursor < end) {
       const next = Math.min(cursor + WINDOW, end)
       const compressed = new Uint8Array(await this.source.slice(cursor, next).arrayBuffer())
-      if (compressed.length === 0) {
+      if (compressed.length !== next - cursor) {
         throw new ZipError('truncated', name)
       }
       inflate.push(compressed, next === end)
@@ -379,12 +420,25 @@ export class ZipArchive {
 
   private async inflate(): Promise<CreateInflate> {
     if (this.inflateFactory === null) {
-      const { Inflate } = await import('fflate')
+      const { Inflate, FlateErrorCode } = await import('fflate')
       this.inflateFactory = (onData) => {
         const stream = new Inflate((chunk) => {
           onData(chunk)
         })
-        return { push: (chunk, final) => stream.push(chunk, final) }
+        return {
+          push(chunk, final) {
+            try {
+              stream.push(chunk, final)
+            } catch (error) {
+              const code = (error as { code?: number } | null)?.code
+              if (code === FlateErrorCode.UnexpectedEOF || code === FlateErrorCode.InvalidBlockType ||
+                  code === FlateErrorCode.InvalidLengthLiteral || code === FlateErrorCode.InvalidDistance) {
+                throw new ZipError('corrupt')
+              }
+              throw error
+            }
+          },
+        }
       }
     }
     return this.inflateFactory

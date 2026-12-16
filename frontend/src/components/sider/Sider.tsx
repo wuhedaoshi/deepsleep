@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
 import {
   IconSearchOutline16,
@@ -17,15 +17,16 @@ import type { SessionSummary } from '../../services/chat/types.js'
 import { Button } from '../base/Button.js'
 import { IconButton } from '../base/IconButton.js'
 import { Modal } from '../base/Modal.js'
+import { useAndroidBack } from '../base/useAndroidBack.js'
 import { showToast } from '../base/toastState.js'
 import { openSettings } from '../settings/settingsDialogState.js'
 import { closeMobileSider, useMobileSider } from './mobileSiderState.js'
 import { useSiderSearch } from './siderSearchState.js'
-import { SessionItem } from './SessionItem.js'
+import { SessionRows } from './SessionRows.js'
 import styles from './Sider.module.css'
 
 /** 展开的侧边栏：名称与收起按钮、开启新对话、按时间分组的会话列表、底部设置；移动端放在抽屉里，收起按钮关闭抽屉 */
-export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
+export const Sider = memo(function Sider({ mobile = false }: { mobile?: boolean }) {
   const t = useTranslate()
   const sessions = useChatStore((state) => state.sessions)
   const activeId = useChatStore((state) => state.activeId)
@@ -36,6 +37,34 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
   const [searchClosing, setSearchClosing] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
+  const drawerOpen = useMobileSider((state) => mobile && state.open)
+  const cancelSelection = () => {
+    setSelecting(false)
+    setSelected(new Set())
+  }
+  useAndroidBack(drawerOpen || (!mobile && selecting), () => {
+    if (selecting) {
+      cancelSelection()
+    } else {
+      closeMobileSider()
+    }
+  })
+  useAndroidBack(searchPreparing || searchOpen || searchClosing, () => {
+    setSearchPreparing(false)
+    setSearchClosing(searchOpen || searchClosing)
+    setSearchOpen(false)
+  })
+  const toggleSelected = useCallback((id: string) => {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (next.has(id)) {
+        next.delete(id)
+      } else {
+        next.add(id)
+      }
+      return next
+    })
+  }, [])
   const searchFocus = useSiderSearch((state) => state.focus)
   const lastSearchFocus = useRef(searchFocus)
 
@@ -66,7 +95,7 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
     }
   }, [searchPreparing])
   const groups = useMemo(() => groupSessions(sessions, now, t), [sessions, now, t])
-
+  const listRef = useRef<HTMLDivElement>(null)
 
   const [deleting, setDeleting] = useState<SessionSummary | null>(null)
 
@@ -113,10 +142,7 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
             type="button"
             className={styles.batchClose}
             aria-label={t('cancel')}
-            onClick={() => {
-              setSelecting(false)
-              setSelected(new Set())
-            }}
+            onClick={cancelSelection}
           >
             ×
           </button>
@@ -149,9 +175,9 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
       </button>
       )}
       <div className={styles.listWrap}>
-        <div className={styles.list}>
+        <div className={styles.list} ref={listRef} data-ds-sessions>
           {groups.map((group, groupIndex) => (
-            <div key={group.key} className={styles.section}>
+            <div key={String(!!group.sessions[0]?.pinned) + group.key} className={styles.section}>
               <div className={styles.sectionHeader}>
                 <span>{group.label}</span>
                 {groupIndex === 0 && !selecting ? (
@@ -168,27 +194,17 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
                   </button>
                 ) : null}
               </div>
-              {group.sessions.map((session) => (
-                <SessionItem
-                  key={session.id}
-                  session={session}
-                  active={session.id === activeId}
-                  selecting={selecting}
-                  selected={selected.has(session.id)}
-                  onToggle={() => {
-                    setSelected((current) => {
-                      const next = new Set(current)
-                      if (next.has(session.id)) {
-                        next.delete(session.id)
-                      } else {
-                        next.add(session.id)
-                      }
-                      return next
-                    })
-                  }}
-                  onDelete={() => setDeleting(session)}
-                />
-              ))}
+              <SessionRows
+                list={listRef}
+                sessions={group.sessions}
+                activeId={activeId}
+                mobile={mobile}
+                selecting={selecting}
+                selected={selected}
+                onToggle={toggleSelected}
+                onDelete={setDeleting}
+                windowed={sessions.length > 120}
+              />
             </div>
           ))}
         </div>
@@ -343,16 +359,26 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
       ) : null}
     </div>
   )
-}
+})
 
 /** 移动端抽屉：浮在页面上方，点空白区域关闭。 */
-export const MobileSider = () => {
+export const MobileSider = memo(function MobileSider() {
   const open = useMobileSider((state) => state.open)
   // 常驻挂载，靠 data-open 驱动位移与淡入淡出，收起时保留退场动画。
   return (
     <div className={styles.drawerLayer} data-open={open || undefined}>
-      <div className={styles.drawerMask} onClick={closeMobileSider} aria-hidden="true" />
-      <div className={styles.drawer} role="dialog" aria-hidden={!open} data-ds-drawer>
+      <div className={styles.drawerMask} data-ds-mask onClick={closeMobileSider} aria-hidden="true" />
+      <div
+        className={styles.drawer}
+        role="dialog"
+        aria-hidden={!open}
+        data-ds-drawer
+        ref={(el) => {
+          if (el) {
+            el.inert = !open
+          }
+        }}
+      >
         <div className={styles.drawerBackdrop} />
         <div className={styles.drawerBody}>
           <Sider mobile />
@@ -360,4 +386,4 @@ export const MobileSider = () => {
       </div>
     </div>
   )
-}
+})

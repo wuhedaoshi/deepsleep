@@ -1,6 +1,7 @@
 import { useRef } from 'react'
 import { useTranslate } from '../../i18n/index.js'
 import { ACCEPT } from '../../services/attachments.js'
+import { useAndroidBack } from '../base/useAndroidBack.js'
 import { IconCameraOutline20, IconFileOutline20, IconImageOutline20 } from '../base/icons.js'
 import styles from './AttachSheet.module.css'
 
@@ -25,6 +26,7 @@ export const AttachSheet = ({
   onFiles: (files: File[]) => void
 }) => {
   const t = useTranslate()
+  useAndroidBack(open, onClose)
   const cameraRef = useRef<HTMLInputElement>(null)
   const albumRef = useRef<HTMLInputElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -60,10 +62,11 @@ export const AttachSheet = ({
     <>
       <div
         className={`${styles.mask} ${open ? styles.maskOpen : ''}`}
+        data-no-swipe
         onClick={onClose}
         aria-hidden={!open}
       />
-      <div className={`${styles.sheet} ${open ? styles.sheetOpen : ''}`} role="dialog">
+      <div className={`${styles.sheet} ${open ? styles.sheetOpen : ''}`} role="dialog" aria-hidden={!open}>
         <div className={styles.grabber} />
         <div className={styles.tiles}>
           <button type="button" className={styles.tile} onClick={takePhoto}>

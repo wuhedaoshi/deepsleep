@@ -1,4 +1,34 @@
-import type { Message, Session } from './types.js'
+import type { AssistantMessage, Message, Session } from './types.js'
+
+// 生成中的回复不进入已完成的上下文。仅在替换其正文且问题、分支和联网资料
+// 均未变化时，复用同一份索引输入。实际显示、持久化和请求始终读取最新消息。
+const streamBases = new WeakMap<Session, Session>()
+export const getStreamBase = (session: Session) => streamBases.get(session) ?? session
+
+export const replaceReply = (session: Session, reply: AssistantMessage): Session => {
+  const messages = session.messages
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const current = messages[i]
+    if (current.id !== reply.id || current.role !== 'assistant') {
+      continue
+    }
+    const next = { ...session, messages: messages.slice() }
+    next.messages[i] = {
+      ...reply,
+      parentId: current.parentId,
+      selectedChildId: current.selectedChildId,
+    }
+    if (
+      (current.status === 'pending' || current.status === 'streaming') &&
+      (reply.status === 'pending' || reply.status === 'streaming') &&
+      current.clientWeb === reply.clientWeb
+    ) {
+      streamBases.set(next, getStreamBase(session))
+    }
+    return next
+  }
+  return session
+}
 
 /** 将线性消息列表规范化为单分支，保留消息 ID、内容及时间。 */
 export const normalizeSession = (session: Session): Session =>
@@ -15,24 +45,30 @@ export const normalizeSession = (session: Session): Session =>
       }
 
 /** 展示内容与请求上下文共用当前选中的分支路径。 */
-export const getVisibleMessages = (session: Session): Message[] => {
+export const getVisiblePositions = (session: Session): number[] => {
   if (session.rootMessageId === undefined) {
-    return session.messages
+    return session.messages.map((_, i) => i)
   }
-  const byId = new Map(session.messages.map((message) => [message.id, message]))
-  const path: Message[] = []
+  const byId = new Map<string, number>()
+  session.messages.forEach((message, index) => byId.set(message.id, index))
+  const path: number[] = []
   let id = session.rootMessageId
   while (id) {
-    const message = byId.get(id)
-    if (!message) {
+    const index = byId.get(id)
+    if (index === undefined) {
       break
     }
-    path.push(message)
+    path.push(index)
     byId.delete(id)
-    id = message.selectedChildId ?? null
+    id = session.messages[index].selectedChildId ?? null
   }
   return path
 }
+
+export const getVisibleMessages = (session: Session): Message[] =>
+  session.rootMessageId === undefined
+    ? session.messages
+    : getVisiblePositions(session).map((index) => session.messages[index])
 
 export type MessageVersions = { ids: string[]; index: number }
 

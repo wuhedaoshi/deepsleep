@@ -1,9 +1,10 @@
 import clsx from 'clsx'
-import { useEffect, useId, useRef, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslate } from '../../i18n/index.js'
 import { IconCloseOutline16 } from './icons.js'
 import { IconButton } from './IconButton.js'
+import { useAndroidBack } from './useAndroidBack.js'
 import styles from './Modal.module.css'
 
 /** 当前打开的弹窗，后打开的在末尾；叠放时 Esc 只关闭最上层 */
@@ -18,6 +19,8 @@ export const Modal = ({
   className,
   mainClassName,
   ignoreButtonLongPress = false,
+  exiting = false,
+  onExited,
   onClose,
 }: {
   title: ReactNode
@@ -29,14 +32,68 @@ export const Modal = ({
   /** 内容区的 class */
   mainClassName?: string
   ignoreButtonLongPress?: boolean
+  exiting?: boolean
+  onExited?: () => void
   onClose: () => void
 }) => {
   const t = useTranslate()
   const titleId = useId()
+  useAndroidBack(true, () => {
+    if (!exiting) {
+      onClose()
+    }
+  })
+  const overlayRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const overlay = overlayRef.current
+    if (!overlay) {
+      return
+    }
+    overlay.inert = exiting
+    const viewport = window.visualViewport
+    let frame = 0
+    const update = () => {
+      if (viewport && viewport.scale !== 1) {
+        return
+      }
+      const height = viewport?.height ?? window.innerHeight
+      // 普通窗口交给 fixed + inset 同步跟随旋转，避免 resize 事件送达前沿用上一屏的高度。
+      // 仅在软键盘等缩小可视区域时指定像素高度。
+      const inset = viewport?.offsetTop ?? 0
+      const constrained = height < window.innerHeight - 0.5
+      overlay.style.top = inset > 0 ? inset + 'px' : ''
+      overlay.style.height = constrained ? height + 'px' : ''
+      overlay.toggleAttribute('data-ds-inset', constrained)
+      overlay.toggleAttribute('data-ds-tight', height <= 350)
+    }
+    const resize = () => {
+      update()
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        const active = document.activeElement
+        if (active instanceof HTMLElement && overlay.contains(active) && active.matches('input,textarea')) {
+          active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        }
+      })
+    }
+    resize()
+    viewport?.addEventListener('resize', resize)
+    viewport?.addEventListener('scroll', update)
+    window.addEventListener('resize', resize)
+    return () => {
+      cancelAnimationFrame(frame)
+      viewport?.removeEventListener('resize', resize)
+      viewport?.removeEventListener('scroll', update)
+      window.removeEventListener('resize', resize)
+    }
+  }, [exiting])
   const heldButton = useRef<{ button: HTMLButtonElement; start: number } | null>(null)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
   useEffect(() => {
+    if (exiting) {
+      return
+    }
     const token = {}
     openModals.push(token)
     const onKeyDown = (event: KeyboardEvent) => {
@@ -49,11 +106,19 @@ export const Modal = ({
       openModals.splice(openModals.indexOf(token), 1)
       document.removeEventListener('keydown', onKeyDown)
     }
-  }, [])
+  }, [exiting])
 
   return createPortal(
     <div
-      className={styles.overlay}
+      className={clsx(styles.overlay, exiting && styles.exiting)}
+      data-no-swipe
+      ref={overlayRef}
+      aria-hidden={exiting || undefined}
+      onAnimationEnd={(event) => {
+        if (exiting && event.target === event.currentTarget) {
+          onExited?.()
+        }
+      }}
       onMouseDown={(event) => event.target === event.currentTarget && onClose()}
     >
       <div

@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
 import { Button } from '../base/Button.js'
 import { Modal } from '../base/Modal.js'
 import { showToast } from '../base/toastState.js'
-import { formatLog, getLogEntries, logInfo } from '../../services/log.js'
+import { formatLog, logInfo } from '../../services/log.js'
 import { exportLog } from '../../services/logExport.js'
 import { copyText } from '../../services/clipboard.js'
+import styles from './Settings.module.css'
 
 /** 原生侧日志文件的绝对路径；桌面浏览器为空 */
 const nativeLogPath = (): string => {
@@ -23,18 +24,27 @@ const nativeLogPath = (): string => {
  */
 export const LogPanel = ({ onClose }: { onClose: () => void }) => {
   const t = useTranslate()
-  const [text, setText] = useState(() => formatLog())
+  const [text, setText] = useState('')
+  const output = useRef<HTMLPreElement>(null)
   const [path] = useState(() => nativeLogPath())
   const [saved, setSaved] = useState('')
+  const [saving, setSaving] = useState(false)
 
   // 打开时补一条，方便对照「用户点了什么」与「后台发生了什么」
-  useEffect(() => {
+  useLayoutEffect(() => {
     logInfo('log', '打开日志面板')
     setText(formatLog())
   }, [])
 
+  useLayoutEffect(() => {
+    const element = output.current
+    if (element) {
+      element.scrollTop = element.scrollHeight
+    }
+  }, [text])
+
   const refresh = () => {
-    setText(formatLog(getLogEntries()))
+    setText(formatLog())
     showToast({ key: 'logRefreshed' })
   }
 
@@ -47,18 +57,25 @@ export const LogPanel = ({ onClose }: { onClose: () => void }) => {
   }
 
   const save = async () => {
+    if (saving) {
+      return
+    }
+    setSaving(true)
+    setSaved('')
     try {
       const location = await exportLog()
       setSaved(location)
       showToast({ key: 'logSaved' })
     } catch {
       showToast({ key: 'logSaveFailed' })
+    } finally {
+      setSaving(false)
     }
   }
 
   return (
-    <Modal title={t('logPanelTitle')} closable onClose={onClose}>
-      <p style={{ margin: '0 0 8px', color: 'var(--text-secondary, #6b7280)', fontSize: 13 }}>
+    <Modal title={t('logPanelTitle')} closable onClose={onClose} mainClassName={styles.logBody}>
+      <p style={{ margin: '0 0 8px', fontSize: 13 }}>
         {t('logPanelHint')}
       </p>
       {path === '' ? null : (
@@ -68,12 +85,15 @@ export const LogPanel = ({ onClose }: { onClose: () => void }) => {
       )}
       {saved === '' ? null : <p style={{ margin: '0 0 8px', fontSize: 12 }}>{saved}</p>}
       <pre
+        ref={output}
         style={{
           maxHeight: '46vh',
           overflow: 'auto',
           margin: '0 0 12px',
           padding: 10,
-          background: 'var(--dsw-alias-bg-l2, #f6f7f9)',
+          background: 'var(--dsw-alias-bg-base)',
+          color: 'var(--dsw-alias-label-primary)',
+          border: '1px solid var(--dsw-alias-border-l2)',
           borderRadius: 10,
           fontSize: 11,
           lineHeight: 1.5,
@@ -90,7 +110,7 @@ export const LogPanel = ({ onClose }: { onClose: () => void }) => {
         <Button variant="outlined" size="m" onClick={() => void copy()}>
           {t('logCopy')}
         </Button>
-        <Button variant="primary" size="m" onClick={() => void save()}>
+        <Button variant="primary" size="m" disabled={saving} onClick={() => void save()}>
           {t('logSave')}
         </Button>
       </div>

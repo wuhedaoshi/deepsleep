@@ -20,6 +20,8 @@ export class BackupError extends Error {
  */
 export const BACKUP_ERROR_KEYS = [
   'backupIncomplete',
+  'backupUnsafeReplacement',
+  'backupCorruptFiles',
   'backupInvalidBranches',
   'backupInvalidFiles',
   'backupInvalidJson',

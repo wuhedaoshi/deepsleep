@@ -121,3 +121,34 @@
   color: var(--dsw-alias-label-primary-foreground);
   background-color: var(--dsw-alias-state-error-primary);
 }
+
+.remove:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .editable {
+    padding-right: 40px;
+  }
+
+  .remove {
+    top: 0;
+    right: 0;
+    box-sizing: border-box;
+    width: 36px;
+    height: 36px;
+    border: 6px solid transparent;
+    background-clip: padding-box;
+    opacity: 1;
+  }
+}
+
+@container chat-area (max-height: 330px) {
+  .editable {
+    min-height: 52px;
+  }
+
+  .editable .content {
+    padding-block: 4px;
+  }
+}

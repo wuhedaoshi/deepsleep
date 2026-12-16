@@ -4,6 +4,23 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="theme-color" content="#ffffff" />
+    <script>
+      // 首帧在样式和主脚本下载前就使用上次选择的主题。
+      (function () {
+        var preference
+        try { preference = localStorage.getItem('deepsleep:theme-preference') } catch (e) {}
+        var systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches
+        try {
+          var native = window.__deepsleepNative
+          if (native && typeof native.isSystemDark === 'function') systemDark = native.isSystemDark()
+        } catch (e) {}
+        var dark = preference === 'dark' || (preference !== 'light' && systemDark)
+        var color = dark ? '#151517' : '#ffffff'
+        document.documentElement.style.backgroundColor = color
+        document.documentElement.style.colorScheme = dark ? 'dark' : 'light'
+        document.querySelector('meta[name="theme-color"]').content = color
+      })()
+    </script>
     <title>Deepsleep</title>
     <link rel="icon" type="image/png" sizes="512x512" href="icon-512.png" />
     <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
@@ -11,7 +28,14 @@
     <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png" />
     <link rel="manifest" href="manifest.webmanifest" />
   </head>
-  <body>
+  <!-- 在解析器创建 body 和执行下一段脚本之间，先沿用 head 已确定的背景。 -->
+  <body style="background-color:inherit">
+    <script>
+      if (document.documentElement.style.colorScheme === 'dark') {
+        document.body.setAttribute('data-ds-dark-theme', 'dark')
+      }
+      document.body.style.removeProperty('background-color')
+    </script>
     <div id="root"></div>
     <!--
       旧 WebView 兼容垫片（必须在本文件的兜底脚本与 bundle 之前执行）。
@@ -129,12 +153,12 @@
             return
           }
           root.innerHTML =
-            '<div style="padding:28px 18px;font:14px/1.7 -apple-system,system-ui,sans-serif;color:#111">' +
+            '<div style="padding:28px 18px;font:14px/1.7 -apple-system,system-ui,sans-serif">' +
             '<h1 style="font-size:18px;margin:0 0 10px">界面没加载出来</h1>' +
-            '<p style="margin:0 0 10px;color:#555">脚本没有正常启动（' +
+            '<p style="margin:0 0 10px">脚本没有正常启动（' +
             reason +
             '）。这不是白屏卡死，而是前端 bundle 没跑起来。</p>' +
-            '<p style="margin:0 0 10px;color:#555">日志文件：<code>Android/data/com.deepsleep.app/files/logs/deepsleep.log</code></p>' +
+            '<p style="margin:0 0 10px">日志文件：<code>Android/data/com.deepsleep.app/files/logs/deepsleep.log</code></p>' +
             '<button id="reload" style="padding:9px 16px;border-radius:999px;border:1px solid #ccc;background:#f5f5f5;font-size:14px">重新加载</button>' +
             '</div>'
           var button = document.getElementById('reload')
@@ -165,7 +189,7 @@
         }, 8000)
         window.addEventListener('error', function (event) {
           if (!window.__deepsleepBooted && event && event.message) {
-            report(event.message.slice(0, 120))
+            report('脚本错误，行号 ' + Number(event.lineno || 0))
           }
         })
       })()

@@ -215,14 +215,14 @@
   z-index: 799;
   background: rgba(15, 23, 42, 0.28);
   opacity: 0;
-  transition: opacity var(--panel-motion-duration) ease;
+  transition: opacity var(--panel-motion-duration) var(--panel-motion-ease);
 }
 
 .drawerBackdrop {
   position: absolute;
   inset: 0;
-  background: rgba(255, 255, 255, 0.74);
-  border-right: 1px solid rgba(255, 255, 255, 0.55);
+  background: var(--dsw-specific-sidebar-fill);
+  border-right: 1px solid var(--dsw-alias-border-l1);
 }
 
 .drawerLayer[data-open] .drawer {
@@ -239,8 +239,7 @@
 }
 
 .mobile {
-  width: 300px;
-  max-width: calc(100vw - 48px);
+  width: var(--drawer-width);
 
   .listWrap {
     margin-top: 16px;

@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { closeMobileSider, useMobileSider } from './mobileSiderState.js'
+import { useMobileSider } from './mobileSiderState.js'
 
 /**
  * 全屏手势：收起状态下整屏任意位置右滑都能拉出抽屉。
@@ -30,9 +30,6 @@ const inScrollableX = (target: EventTarget | null): boolean => {
   return false
 }
 
-const drawerEl = () => document.querySelector('[data-ds-drawer]') as HTMLElement | null
-const mainEl = () => document.querySelector('[data-ds-main]') as HTMLElement | null
-
 /**
  * 移动端边缘滑动开合侧边栏，跟随手指实时位移。
  *
@@ -46,6 +43,12 @@ export const useEdgeSwipe = (enabled: boolean) => {
     if (!enabled) {
       return
     }
+    const drawer = document.querySelector<HTMLElement>('[data-ds-drawer]')
+    const main = document.querySelector<HTMLElement>('[data-ds-main]')
+    const mask = document.querySelector<HTMLElement>('[data-ds-mask]')
+    if (!drawer || !main || !mask) {
+      return
+    }
     let tracking = false
     let dragging = false
     let startX = 0
@@ -53,61 +56,41 @@ export const useEdgeSwipe = (enabled: boolean) => {
     let lastX = 0
     let lastTime = 0
     let velocity = 0
-    let width = 300
+    let width = 1
+    let initial = 0
 
     const apply = (progress: number) => {
-      const drawer = drawerEl()
-      const main = mainEl()
       const clamped = Math.max(0, Math.min(1, progress))
-      if (drawer) {
-        drawer.style.transition = 'none'
-        drawer.style.transform = `translateX(${(clamped - 1) * 100}%)`
-      }
-      if (main) {
-        main.style.transition = 'none'
-        main.style.transform = `translateX(${clamped * 78}%)`
-        main.style.borderTopLeftRadius = '16px'
-        main.style.borderBottomLeftRadius = '16px'
-      }
+      drawer.style.transform = `translateX(${(clamped - 1) * width}px)`
+      main.style.transform = `translateX(${clamped * width}px)`
+      mask.style.opacity = String(clamped)
     }
 
-    const settle = (shouldOpen: boolean) => {
-      const drawer = drawerEl()
-      const main = mainEl()
-      const transition = 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)'
-      if (drawer) {
-        drawer.style.transition = transition
-        drawer.style.transform = shouldOpen ? 'translateX(0)' : 'translateX(-102%)'
+    // CSS 接管松手后的目标和过渡。没有延时清理，下一次反向拖动可从当前帧继续。
+    const reset = () => {
+      tracking = false
+      if (!dragging) {
+        return
       }
-      if (main) {
-        main.style.transition = transition
-        main.style.transform = shouldOpen ? 'translateX(78%)' : 'translateX(0)'
+      dragging = false
+      for (const el of [drawer, main, mask]) {
+        el.style.transition = ''
       }
-      const clear = () => {
-        for (const el of [drawer, main]) {
-          if (!el) {
-            continue
-          }
-          el.style.transition = ''
-          el.style.transform = ''
-        }
-      }
-      setTimeout(clear, 340)
-      if (shouldOpen) {
-        useMobileSider.setState({ open: true })
-      } else {
-        closeMobileSider()
-      }
+      drawer.style.transform = ''
+      main.style.transform = ''
+      mask.style.opacity = ''
+      delete main.dataset.dragging
     }
 
     const onStart = (event: TouchEvent) => {
+      reset()
       if (event.touches.length !== 1) {
         return
       }
       const touch = event.touches[0]
       const target = event.target
       if (target instanceof Element) {
-        if (target.closest('[data-no-swipe]')) {
+        if (target.closest('[data-no-swipe],[role="menu"],[role="listbox"],input,textarea,[contenteditable="true"]')) {
           return
         }
         const dialog = target.closest('[role="dialog"]')
@@ -126,7 +109,6 @@ export const useEdgeSwipe = (enabled: boolean) => {
       lastX = startX
       lastTime = event.timeStamp
       velocity = 0
-      width = Math.min(300, window.innerWidth * 0.78)
     }
 
     const onMove = (event: TouchEvent) => {
@@ -143,49 +125,61 @@ export const useEdgeSwipe = (enabled: boolean) => {
           tracking = false
           return
         }
-        if (Math.abs(dx) > 6) {
-          dragging = true
-        } else {
+        if (horizontal <= 6) {
           return
         }
+        const rect = drawer.getBoundingClientRect()
+        width = Math.max(1, rect.width)
+        initial = Math.max(0, Math.min(1, rect.right / width))
+        if ((initial === 0 && dx < 0) || (initial === 1 && dx > 0)) {
+          tracking = false
+          return
+        }
+        dragging = true
+        for (const el of [drawer, main, mask]) {
+          el.style.transition = 'none'
+        }
+        main.dataset.dragging = ''
       }
       event.preventDefault()
       const elapsed = Math.max(1, event.timeStamp - lastTime)
       velocity = (touch.clientX - lastX) / elapsed
       lastX = touch.clientX
       lastTime = event.timeStamp
-      const progress = open ? 1 + dx / width : dx / width
-      apply(progress)
+      apply(initial + dx / width)
     }
 
-    const onEnd = () => {
-      if (!tracking) {
+    const onEnd = (event: TouchEvent) => {
+      if (!tracking || !dragging) {
+        reset()
         return
       }
-      const wasDragging = dragging
-      tracking = false
-      dragging = false
-      if (!wasDragging) {
-        return
+      if (event.timeStamp - lastTime > 100) {
+        velocity = 0
       }
-      const dx = lastX - startX
-      const progress = open ? 1 + dx / width : dx / width
-      const shouldOpen = open
-        ? !(progress < 1 - COMMIT || velocity < -FLICK)
-        : progress > COMMIT || velocity > FLICK
-      settle(shouldOpen)
+      const progress = initial + (lastX - startX) / width
+      const shouldOpen = Math.abs(velocity) > FLICK ? velocity > 0 : progress > (open ? 1 - COMMIT : COMMIT)
+      // 快速滑动可能在首帧绘制前松手，先让浏览器确认拖动的起始位置。
+      drawer.getBoundingClientRect()
+      reset()
+      useMobileSider.setState({ open: shouldOpen })
     }
 
     // 左缘起手用 capture 阶段先拿到事件，避免被页面内的滚动容器吞掉。
     document.addEventListener('touchstart', onStart, { passive: true, capture: true })
     document.addEventListener('touchmove', onMove, { passive: false, capture: true })
     document.addEventListener('touchend', onEnd, { passive: true, capture: true })
-    document.addEventListener('touchcancel', onEnd, { passive: true, capture: true })
+    document.addEventListener('touchcancel', reset, { passive: true, capture: true })
+    window.addEventListener('resize', reset)
+    document.addEventListener('visibilitychange', reset)
     return () => {
+      reset()
       document.removeEventListener('touchstart', onStart, { capture: true })
       document.removeEventListener('touchmove', onMove, { capture: true })
       document.removeEventListener('touchend', onEnd, { capture: true })
-      document.removeEventListener('touchcancel', onEnd, { capture: true })
+      document.removeEventListener('touchcancel', reset, { capture: true })
+      window.removeEventListener('resize', reset)
+      document.removeEventListener('visibilitychange', reset)
     }
   }, [enabled, open])
 }

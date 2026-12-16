@@ -1,3 +1,10 @@
+.logBody {
+  max-height: calc(100vh - 112px);
+  max-height: calc(100dvh - 112px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
 .dialog {
   --modal-header-gap: 7px;
   width: 760px;
@@ -487,8 +494,42 @@
 }
 
 .importConfirm {
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
   padding-top: 26px;
   padding-bottom: 24px;
+}
+
+.importConfirmMain {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.recovery {
+  margin: 12px 0;
+  padding: 14px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 14px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.recovery select {
+  margin: 10px 0;
+  max-width: 100%;
+  padding: 7px;
+  color: inherit;
+  background: var(--dsw-alias-bg-base);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+}
+
+.recoveryActions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .importConfirmText {
@@ -588,6 +629,41 @@
   font-size: 12px;
   text-align: center;
   font-variant-numeric: tabular-nums;
+}
+
+/* 键盘展开后让可滚动区域优先留给表单，收起后自动恢复版本栏。 */
+[data-ds-tight] > .dialog {
+  height: 100%;
+  max-height: 100%;
+  padding: 4px 16px 0;
+  border-radius: 12px;
+}
+
+[data-ds-tight] > .dialog > :last-child {
+  display: none;
+}
+
+[data-ds-tight] .dialog .dialogMain {
+  overflow: hidden;
+}
+
+[data-ds-tight] .navigation {
+  padding-block: 0 2px;
+  overflow-y: auto;
+}
+
+[data-ds-tight] .navItem {
+  min-height: 34px;
+  padding-block: 4px;
+}
+
+[data-ds-tight] .content {
+  padding-block: 0 6px;
+  scroll-padding-block: 4px;
+}
+
+[data-ds-tight] .cell {
+  padding-block: 6px;
 }
 
 .balanceDetails {

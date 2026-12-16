@@ -1,4 +1,6 @@
 import { hasNativeWatermark, inspectStorage, writeStorageWatermark } from './storageWatermark.js'
+import { forgetRecovery, freeSpaceMB, hasRecovery, listRecovery, readRecovery, releaseEmergency, saveEmergency, type RecoveryEntry } from './recovery.js'
+import { cancelRolling, queueRolling } from './rolling.js'
 import { create } from 'zustand'
 import { createId } from '../../utils/id.js'
 import { ApiError, streamMessage } from '../api/client.js'
@@ -13,6 +15,7 @@ import {
   appendBranch,
   getVisibleMessages,
   normalizeSession,
+  replaceReply,
   revealMessage,
   selectVersion,
 } from './branches.js'
@@ -111,7 +114,7 @@ type ChatState = {
   sessionSaveErrors: Record<string, boolean>
   /** null 表示新对话（欢迎页） */
   activeId: string | null
-  messageJump: { sessionId: string; messageId: string } | null
+  messageJump: { sessionId: string; messageId: string; keyword?: string } | null
   /** 正在生成回复的会话 */
   streaming: Record<string, AbortController>
   /** 正在做上下文压缩的会话（自动触发与手动 /compact 都登记在这里） */
@@ -137,6 +140,18 @@ export const useChatStore = create<ChatState>(() => ({
 }))
 
 const { getState: get, setState: set } = useChatStore
+
+useChatStore.subscribe((state, previous) => {
+  if ((state.storageWarning && !previous.storageWarning) ||
+      (state.importingHistory && !previous.importingHistory)) {
+    cancelRolling()
+  }
+})
+useSettings.subscribe((state, previous) => {
+  if (!state.autoBackupEnabled && previous.autoBackupEnabled) {
+    cancelRolling()
+  }
+})
 
 const sortSessions = (sessions: SessionSummary[]) =>
   [...sessions].sort((a, b) => {
@@ -169,6 +184,7 @@ const deletionTasks = new Set<Promise<boolean>>()
 const streamFlushes = new Map<string, () => void>()
 let accessSequence = 0
 let historyEpoch = 0
+let committingHistory = false
 let initTask: Promise<void> | undefined
 const sessionLoads = new Map<string, { promise: Promise<void> }>()
 /** 手动压缩的结果：正常压完 / 没有可压区间 / 失败 / 被取消。 */
@@ -240,17 +256,10 @@ const updateSession = (id: string, update: (session: Session) => Session) =>
   })
 
 const updateReply = (sessionId: string, reply: AssistantMessage) =>
-  updateSession(sessionId, (session) => ({
-    ...session,
-    messages: session.messages.map((message) =>
-      message.id === reply.id
-        ? { ...reply, parentId: message.parentId, selectedChildId: message.selectedChildId }
-        : message
-    ),
-  }))
+  updateSession(sessionId, (session) => replaceReply(session, reply))
 
 let watermarkRevision = 0
-const refreshWatermark = (action: 'save' | 'delete') => {
+const refreshWatermark = () => {
   if (!hasNativeWatermark() || get().storageWarning) {
     return
   }
@@ -258,7 +267,11 @@ const refreshWatermark = (action: 'save' | 'delete') => {
   const revision = ++watermarkRevision
   void db.countSavedSessions().then((count) => {
     if (epoch === historyEpoch && revision === watermarkRevision && !get().storageWarning) {
-      writeStorageWatermark(count, db.DB_VERSION, action)
+      if (inspectStorage(count)) {
+        set({ storageWarning: true })
+        return
+      }
+      writeStorageWatermark(count, db.DB_VERSION, 'save')
     }
   }).catch(db.reportStorageError('count saved sessions'))
 }
@@ -304,17 +317,31 @@ const saveSession = (
         }
         const files = pendingFiles.get(sessionId)
         const candidate = stage ? stage(session) : session
+        if (get().sessionSaveErrors[sessionId] && !stage) {
+          saveEmergency(session)
+        }
+        const started = Date.now()
+        let changes: db.SavedChanges
         try {
-          await db.saveSession(candidate, files)
+          changes = await db.saveSession(candidate, files, signal, useSettings.getState().autoBackupEnabled)
         } catch (error) {
           if (!isCurrent()) {
             return false
           }
+          // 事务已取消，回到循环顶部处理之前尚未保存的改动，不触发写盘重试。
+          if (signal?.aborted) {
+            continue
+          }
           const reason = errorSummary(error)
+          // 首次失败就保护缓存，不能等用户点重试，也不能备份未提交的候选摘要。
+          if (attempt === 0 && (!stage || wasDirty || job.resave)) {
+            saveEmergency(getSession(sessionId) ?? session)
+          }
           const retry = /^(AbortError|QuotaExceededError|UnknownError|InvalidStateError)(:|$)/.test(reason)
           const delay = retry ? saveRetryDelays[attempt] : undefined
           logError('storage', delay === undefined ? '会话保存失败' : '会话保存将重试', {
-            action: 'save session', sessionId, attempt: attempt + 1, reason,
+            action: 'save session', attempt: attempt + 1, reason, freeMB: freeSpaceMB(),
+            elapsedMs: Date.now() - started, stage: !!stage,
             messageCount: session.messages.length, fileCount: files?.length ?? 0,
           })
           if (delay !== undefined) {
@@ -325,10 +352,30 @@ const saveSession = (
             unsavedSessions.delete(sessionId)
             return false
           }
+          if (attempt > 0) {
+            saveEmergency(getSession(sessionId) ?? session)
+          }
           set((state) => ({
             sessionSaveErrors: { ...state.sessionSaveErrors, [sessionId]: true },
           }))
           return false
+        }
+        // A newer save may already own this session. Keep its delta chain intact
+        // even if this commit will no longer update UI state.
+        if (!isCurrent() && epoch === historyEpoch && !deletingSessions.has(sessionId) &&
+            useSettings.getState().autoBackupEnabled && !get().storageWarning && !get().importingHistory) {
+          queueRolling(candidate, changes, false)
+        }
+        if (hasNativeWatermark() && !get().storageWarning && !deletingSessions.size &&
+            (attempt || get().sessionSaveErrors[sessionId])) {
+          try {
+            const count = await db.countSavedSessions()
+            if (isCurrent() && inspectStorage(count)) {
+              set({ storageWarning: true })
+            }
+          } catch (error) {
+            db.reportStorageError('verify retry')(error)
+          }
         }
         if (!isCurrent()) {
           return false
@@ -336,14 +383,28 @@ const saveSession = (
         if (stage) {
           updateSession(sessionId, (current) => current === session ? candidate : stage(current))
         }
-        refreshWatermark('save')
+        if (attempt || Date.now() - started > 250) {
+          logInfo('storage', '会话保存完成', { retries: attempt, elapsedMs: Date.now() - started, messages: candidate.messages.length })
+        }
+        refreshWatermark()
         noteSearchSessionChanged(sessionId)
         void import('./backup.js').then(({ scheduleAutoBackup }) => scheduleAutoBackup())
           .catch(db.reportStorageError('schedule automatic backup'))
         if (pendingFiles.get(sessionId) === files) {
           pendingFiles.delete(sessionId)
         }
-        if (getSession(sessionId) === candidate) {
+        const current = getSession(sessionId) === candidate
+        if (useSettings.getState().autoBackupEnabled && !get().storageWarning && !get().importingHistory) {
+          queueRolling(candidate, changes, current && !getStreamController(sessionId))
+        }
+        if (current) {
+          if (!get().storageWarning && !getStreamController(sessionId)) {
+            try {
+              releaseEmergency(sessionId)
+            } catch (error) {
+              db.reportStorageError('release emergency copy')(error)
+            }
+          }
           unsavedSessions.delete(sessionId)
           set((state) => ({
             sessionSaveErrors: Object.fromEntries(
@@ -374,14 +435,41 @@ export const retrySaveSessions = () => {
   }
 }
 
+/** Only explicit confirmation after reviewing recovery may lower the healthy count. */
+export const acceptRecoveredHistory = async () => {
+  const state = get()
+  if (!state.storageWarning || !state.ready || !state.sessions.length || state.importingHistory ||
+      Object.values(state.sessionLoadErrors).some(Boolean) ||
+      unsavedSessions.size || deletingSessions.size) {
+    return false
+  }
+  const count = state.sessions.length
+  if (!await db.acknowledgeSessionIndex(state.sessions) ||
+      get().sessions !== state.sessions || get().importingHistory || unsavedSessions.size || deletingSessions.size) {
+    return false
+  }
+  writeStorageWatermark(count, db.DB_VERSION, 'import')
+  if (inspectStorage(count)) {
+    return false
+  }
+  set({ storageWarning: false })
+  void import('./backup.js').then(({ scheduleAutoBackup }) => scheduleAutoBackup())
+  return true
+}
+
 /** 离开前先合并尚未绘制的增量；隐藏期间浏览器可能暂停动画帧。 */
 export const bindChatPersistence = () => {
   const save = () => {
-    if (get().importingHistory) {
+    // 归档还在排队或校验时，原来的流式回复仍需在退后台时保存。
+    if (committingHistory) {
       return
     }
     for (const [id, flush] of streamFlushes) {
       flush()
+      const latest = getSession(id)
+      if (latest && !deletingSessions.has(id) && (get().sessionSaveErrors[id] || useSettings.getState().autoBackupEnabled)) {
+        saveEmergency(latest)
+      }
       persist(id)
     }
     for (const id of unsavedSessions) {
@@ -464,10 +552,12 @@ export const initChat = (): Promise<void> => {
     try {
       // 启动链路逐步留痕：「白屏」时日志里最后一条就是卡住的位置。
       logInfo('boot', 'initChat: 开始读会话摘要')
-      const summaries = await db.loadSessionSummaries()
+      const { summaries, missing } = await db.loadSessionIndex()
       logInfo('boot', `initChat: 读到 ${summaries.length} 条摘要`)
       if (epoch === historyEpoch) {
-        const storageWarning = inspectStorage(summaries.length)
+        const copies = hasRecovery() ? listRecovery() : []
+        const storageWarning = missing > 0 || inspectStorage(summaries.length) ||
+          (summaries.length === 0 && copies.length > 0)
         set({ ready: true, storageWarning, sessions: sortSessions(summaries) })
         if (!storageWarning && summaries.length > 0) {
           writeStorageWatermark(summaries.length, db.DB_VERSION, 'save')
@@ -482,7 +572,8 @@ export const initChat = (): Promise<void> => {
           ])
           logInfo('storage', '启动存储诊断', {
             persisted, usage: estimate?.usage, quota: estimate?.quota,
-            dbVersion: db.DB_VERSION, sessionCount: summaries.length,
+            dbVersion: db.DB_VERSION, sessionCount: summaries.length, freeMB: freeSpaceMB(),
+            rescueCount: copies.filter((item) => item.emergency).length,
           })
         })().catch(db.reportStorageError('storage diagnostics'))
       }
@@ -525,7 +616,7 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
         return
       }
       if (!stored) {
-        throw new Error(`Session ${id} is missing from local storage`)
+        throw new db.IncompleteSessionError()
       }
       const settled = settleInterrupted(normalizeSession(stored))
       // 读取期间可能已在列表重命名或置顶。列表操作单独落盘，只需回写消息修正。
@@ -538,7 +629,10 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
       trimSessionCache()
     } catch (error) {
       if (epoch === historyEpoch && sessionLoads.get(id) === load) {
-        set((state) => ({ sessionLoadErrors: { ...state.sessionLoadErrors, [id]: true } }))
+        set((state) => ({
+          sessionLoadErrors: { ...state.sessionLoadErrors, [id]: true },
+          storageWarning: state.storageWarning || error instanceof db.IncompleteSessionError,
+        }))
         db.reportStorageError('read session')(error)
       }
     } finally {
@@ -570,11 +664,13 @@ const waitForIdle = (sessionId?: string) =>
   })
 
 /** 替换成功后把内存状态对齐到库里刚写入的内容。 */
-const applyReplacedHistory = (summaries: SessionSummary[]) => {
+const applyReplacedHistory = (summaries: SessionSummary[], merge = false) => {
   sessionAccess.clear()
   unsavedSessions.clear()
   pendingFiles.clear()
-  clearAllDrafts()
+  if (!merge) {
+    clearAllDrafts()
+  }
   invalidateSearchIndex()
   set({
     ready: true,
@@ -589,21 +685,49 @@ const applyReplacedHistory = (summaries: SessionSummary[]) => {
   })
 }
 
-type HistoryReplacePlan<T> = {
-  /** 清库并写数据；抛错表示本次替换失败 */
-  write: () => Promise<T>
-  /** 写完后从库里读回列表（也可以直接返回写入时的结果） */
-  commit: () => Promise<SessionSummary[]>
-}
-
-/** 替换历史对话的公共流程：停生成、等落盘、锁交互，成功后重置内存状态。 */
-const runHistoryReplacement = async <T>(
-  plan: HistoryReplacePlan<T>
-): Promise<{ result: T; sessions: SessionSummary[] }> => {
+/** 确认操作时立即锁定交互，包含归档排队、读取与校验，避免覆盖确认后才新增的对话。 */
+export const withHistoryReplacement = async <T>(
+  operation: (commit: typeof commitHistoryReplacement) => Promise<T>
+) => {
   if (get().importingHistory) {
     throw new Error('History replacement is already in progress')
   }
   set({ importingHistory: true, compactionPrompt: null })
+  try {
+    return await operation(commitHistoryReplacement)
+  } finally {
+    set({ importingHistory: false })
+    retrySaveSessions()
+    const { activeId, ready } = get()
+    // 替换失败时恢复被取消的详情读取，原有记录继续可用。
+    if (activeId !== null) {
+      void ensureSessionLoaded(activeId)
+    } else if (!ready) {
+      void initChat()
+    }
+  }
+}
+
+/** 首次保存失败到最终告警之间仍在重试，不能只检查界面上已经显示的错误。 */
+const assertHistoryImportReady = () => {
+  if (Object.keys(get().sessionSaveErrors).length) {
+    throw new Error('UNSAVED_CHATS')
+  }
+  if (deletingSessions.size || Object.keys(get().streaming).length || compactionTasks.size) {
+    throw new Error('HISTORY_BUSY')
+  }
+  if (unsavedSessions.size) {
+    throw new Error('UNSAVED_CHATS')
+  }
+}
+
+/** 通过预检后进入暂存。显式清空仍可停止生成并等待收尾。 */
+const commitHistoryReplacement = async <T>(write: () => Promise<T>, mode: 'merge' | 'replace' | 'reset') => {
+  const merge = mode === 'merge'
+  if (mode !== 'reset') {
+    assertHistoryImportReady()
+  }
+  committingHistory = true
   try {
     for (const controller of Object.values(get().streaming)) {
       controller.abort()
@@ -620,28 +744,24 @@ const runHistoryReplacement = async <T>(
     await waitForIdle()
     await db.clearStaging()
     let result: T
-    let summaries: SessionSummary[] | null = null
+    let committed: Awaited<ReturnType<typeof db.commitHistory>>
     try {
-      result = await plan.write()
-      summaries = await plan.commit()
+      result = await write()
+      committed = await db.commitHistory(merge)
     } catch (error) {
       await db.clearStaging().catch(db.reportStorageError('clear unfinished history replacement'))
       throw error
     }
-    applyReplacedHistory(summaries)
-    set({ storageWarning: false })
-    writeStorageWatermark(summaries.length, db.DB_VERSION, summaries.length ? 'import' : 'clear')
-    return { result, sessions: summaries }
-  } finally {
-    set({ importingHistory: false })
-    retrySaveSessions()
-    const { activeId, ready } = get()
-    // 替换失败时恢复被取消的详情读取，原有记录继续可用。
-    if (activeId !== null) {
-      void ensureSessionLoaded(activeId)
-    } else if (!ready) {
-      void initChat()
+    const { summaries, missing, added, files } = committed
+    applyReplacedHistory(summaries, merge)
+    const warning = merge && (get().storageWarning || missing > 0 || inspectStorage(summaries.length))
+    set({ storageWarning: warning })
+    if (!warning) {
+      writeStorageWatermark(summaries.length, db.DB_VERSION, summaries.length ? 'import' : 'clear')
     }
+    return { result, sessions: summaries, added, files }
+  } finally {
+    committingHistory = false
   }
 }
 
@@ -650,17 +770,33 @@ const runHistoryReplacement = async <T>(
  * 期间停止生成并禁止修改会话；失败时清除暂存，保留原有记录。
  */
 export const replaceHistory = async (write: () => Promise<void>): Promise<number> => {
-  const { sessions } = await runHistoryReplacement({
-    write,
-    commit: () => db.commitStaging(),
-  })
+  const { sessions } = await withHistoryReplacement((commit) => commit(write, 'reset'))
   return sessions.length
 }
 
 /** 大归档边解析边暂存，提交前保留旧库。 */
-export const replaceHistoryProgressively = async <T>(write: () => Promise<T>): Promise<T> => {
-  const { result } = await runHistoryReplacement({ write, commit: db.commitStaging })
-  return result
+export const replaceHistoryProgressively = <T>(write: () => Promise<T>, merge = false) =>
+  withHistoryReplacement((commit) => commit(write, merge ? 'merge' : 'replace'))
+
+/** 恢复到新 ID，保留同名对话和新消息，原副本留给用户确认后删除。 */
+export const restoreRecovery = async (entry: RecoveryEntry, label: string) => {
+  if (!get().ready || get().importingHistory) {
+    throw new Error('HISTORY_BUSY')
+  }
+  const epoch = historyEpoch
+  const original = settleInterrupted(normalizeSession(await readRecovery(entry)))
+  if (epoch !== historyEpoch || get().importingHistory) {
+    throw new Error('HISTORY_CHANGED')
+  }
+  const session = { ...original, id: createId(), title: label + ' · ' + original.title, updatedAt: Date.now() }
+  await db.saveSession(session)
+  if (epoch !== historyEpoch || get().importingHistory) {
+    throw new Error('HISTORY_CHANGED')
+  }
+  set((state) => ({ sessions: sortSessions([toSessionSummary(session), ...state.sessions]) }))
+  noteSearchSessionChanged(session.id)
+  refreshWatermark()
+  selectSession(session.id)
 }
 
 export const newChat = () => {
@@ -670,10 +806,10 @@ export const newChat = () => {
   }
 }
 
-export const selectSession = (id: string, messageId?: string) => {
+export const selectSession = (id: string, messageId?: string, keyword?: string) => {
   if (!get().importingHistory && get().sessions.some((session) => session.id === id)) {
     touchSession(id)
-    const jump = messageId ? { sessionId: id, messageId } : null
+    const jump = messageId ? { sessionId: id, messageId, keyword } : null
     set((state) => ({
       activeId: id,
       messageJump: jump,
@@ -751,9 +887,21 @@ const removeSessionData = async (id: string): Promise<boolean> => {
     if (epoch !== historyEpoch) {
       return false
     }
-    await db.deleteSession(id)
+    // 对照删除事务内的原始计数，只允许本次操作确实移除的记录降低水位。
+    const remaining = await db.deleteSession(id, (before, exists) =>
+      (exists || unsavedSessions.has(id)) &&
+      (get().storageWarning || !hasNativeWatermark() || !inspectStorage(before)))
+    if (remaining === null) {
+      logError('storage', '删除前会话数量异常，已保留恢复副本')
+      set({ storageWarning: true })
+      return false
+    }
+    watermarkRevision++
+    if (!get().storageWarning) {
+      writeStorageWatermark(remaining, db.DB_VERSION, 'delete')
+    }
+    forgetRecovery(id)
     noteSearchSessionRemoved(id)
-    refreshWatermark('delete')
     if (epoch !== historyEpoch) {
       return true
     }
@@ -1836,6 +1984,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             delete next.sendFullHistoryOnce
             return next
           })
+          // 流式响应可能持续数分钟。在等待回复时被系统回收也不能重复消费。
+          persist(sessionId)
         }
         const events = connection
           ? streamCompatibleChat(connection, body, controller.signal)

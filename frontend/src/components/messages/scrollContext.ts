@@ -4,3 +4,8 @@ import { createContext, useContext } from 'react'
 export const ScrollToBottomContext = createContext<() => void>(() => {})
 
 export const useScrollToBottom = () => useContext(ScrollToBottomContext)
+
+export const ReadingContext = createContext<{
+  following: () => boolean
+  jump: { messageId: string; keyword?: string } | null
+}>({ following: () => true, jump: null })

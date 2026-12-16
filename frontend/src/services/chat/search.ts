@@ -105,7 +105,13 @@ const reconcileIndex = async (
       entries.push(old.title === title ? old : { ...old, title, titleLower: title.toLowerCase() })
       continue
     }
-    const session = await db.loadSession(summary.id)
+    // 一条损坏的会话不能使其余会话都无法搜索。残缺内容仍可由数据管理导出。
+    const session = await db.loadSession(summary.id).catch((error: unknown) => {
+      if (error instanceof db.IncompleteSessionError) {
+        return undefined
+      }
+      throw error
+    })
     if (epoch !== indexEpoch) {
       return null
     }

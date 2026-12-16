@@ -1,6 +1,7 @@
 :root {
   --panel-motion-duration: 240ms;
   --panel-motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --drawer-width: min(300px, calc(100vw - 48px));
   --message-list-max-width: 840px;
   --message-list-padding-horizontal: 44px;
 }
@@ -28,6 +29,16 @@ body {
 
   --scroll-color: rgba(0, 0, 0, 0.08);
   --scroll-color-hover: rgba(0, 0, 0, 0.15);
+
+  /* 面板和旧控件共享同一套深浅色变量，弹到 body 下的浮层也继承。 */
+  --surface-primary: var(--dsw-alias-bg-base);
+  --surface-tertiary: var(--dsw-alias-bg-skeleton);
+  --text-primary: var(--dsw-alias-label-primary);
+  --text-secondary: var(--dsw-alias-label-secondary);
+  --text-tertiary: var(--dsw-alias-label-tertiary);
+  --border-l2: var(--dsw-alias-border-l2);
+  --fill-tertiary: var(--dsw-alias-border-l2);
+  --fill-quaternary: var(--dsw-alias-bg-skeleton);
 }
 
 body.dark {
@@ -43,6 +54,14 @@ body.change-theme *,
 body.change-theme *::before,
 body.change-theme *::after {
   transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 @media not all and (min-width: 768px) {

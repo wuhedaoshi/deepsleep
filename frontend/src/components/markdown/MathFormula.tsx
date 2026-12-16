@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { ensureKatex, type Katex } from '../../services/markdown/katex.js'
 
 /** renderToString 外层包裹的标签，组件自己渲染外层，这里切掉 */
@@ -13,10 +13,12 @@ type MathHtmlResult = {
 }
 
 const noop = () => {}
+export const MathStreamingContext = createContext(false)
 
 /** KaTeX 渲染公式；出错时保留上次成功的结果（流式中公式未写完），没有则展示原文 */
 const useMathHtml = (input: string, isInline: boolean): MathHtmlResult => {
-  const previousResultRef = useRef<MathHtmlResult | null>(null)
+  const streaming = useContext(MathStreamingContext)
+  const previousResultRef = useRef<{ input: string; result: MathHtmlResult } | null>(null)
   const katexRef = useRef(ensureKatex())
   const [katex, setKatex] = useState<Katex | null>(
     katexRef.current instanceof Promise ? null : katexRef.current
@@ -38,12 +40,15 @@ const useMathHtml = (input: string, isInline: boolean): MathHtmlResult => {
         .renderToString(input, { throwOnError: true, strict: false, displayMode: !isInline })
         .slice(prefix.length, -suffix.length)
       const result = { html, renderMode: 'katex' } as const
-      previousResultRef.current = result
+      previousResultRef.current = { input, result }
       return result
     } catch {
-      return previousResultRef.current ?? { html: input, renderMode: 'fallback' }
+      const prior = previousResultRef.current
+      // 仅流式拼接同一公式时沿用已渲染的前缀，结束后必须显示完整原文。
+      return streaming && prior && input.startsWith(prior.input)
+        ? prior.result : { html: input, renderMode: 'fallback' }
     }
-  }, [input, isInline, katex])
+  }, [input, isInline, katex, streaming])
 }
 
 export const MathBlock = memo(function MathBlock({ value }: { value: string }) {

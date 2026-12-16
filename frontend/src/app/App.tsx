@@ -1,6 +1,7 @@
 import { openSettings } from '../components/settings/settingsDialogState.js'
 import clsx from 'clsx'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
+import { listRecovery } from '../services/chat/recovery.js'
 import { useTranslate } from '../i18n/index.js'
 import { useSettings } from '../services/settings.js'
 import { useIsMobile, useMobileViewport, usePreventPageScroll } from './viewport.js'
@@ -43,19 +44,28 @@ export const App = () => {
   const initError = useChatStore((state) => state.initError)
   const storageWarning = useChatStore((state) => state.storageWarning)
   const saveError = useChatStore((state) => Object.values(state.sessionSaveErrors).some(Boolean))
+  const [emergency, setEmergency] = useState(() => listRecovery().some((entry) => entry.emergency))
+  const [exporting, setExporting] = useState(false)
+  const exportPending = async () => {
+    setExporting(true)
+    try {
+      const { exportRescue } = await import('../services/chat/backup.js')
+      await exportRescue()
+      showToast({ key: 'rescueExported' })
+    } catch {
+      showToast({ key: 'rescueFailed' })
+    } finally {
+      setExporting(false)
+    }
+  }
   const importingHistory = useChatStore((state) => state.importingHistory)
-  const session = useChatStore((state) =>
+  const hasSession = useChatStore((state) =>
     state.activeId !== null && Object.hasOwn(state.sessionCache, state.activeId)
-      ? state.sessionCache[state.activeId]
-      : undefined
   )
   const sessionLoadError = useChatStore((state) =>
     state.activeId === null ? false : state.sessionLoadErrors[state.activeId] === true
   )
   const frameRef = useMobileViewport(isMobile)
-  const streaming = useChatStore((state) =>
-    state.activeId === null ? false : Object.hasOwn(state.streaming, state.activeId)
-  )
   const activeId = useChatStore((state) => state.activeId)
 
   usePreventPageScroll(isMobile)
@@ -69,6 +79,30 @@ export const App = () => {
   // 文件数、存储空间达到上限时，附件上只显示「上传失败」，原因用 toast 说明
   useEffect(() => onUploadNotice(showToast), [])
   useEffect(bindChatPersistence, [])
+
+  // 先让浮层消费系统返回。保存失败时留在当前对话，再按一次仍可退到后台。
+  useEffect(() => {
+    if (!saveError) {
+      return
+    }
+    let warnedAt = -Infinity
+    const warnBeforeLeaving = (event: Event) => {
+      if (event.defaultPrevented) {
+        warnedAt = -Infinity
+        return
+      }
+      const now = performance.now()
+      if (now - warnedAt < 3000) {
+        warnedAt = -Infinity
+        return
+      }
+      warnedAt = now
+      event.preventDefault()
+      showToast({ key: 'unsavedBackWarning' })
+    }
+    window.addEventListener('deepsleep-back', warnBeforeLeaving)
+    return () => window.removeEventListener('deepsleep-back', warnBeforeLeaving)
+  }, [saveError])
 
   // 搜索结果面板只属于当前会话
   useEffect(closeSearchPanel, [activeId])
@@ -103,8 +137,14 @@ export const App = () => {
 
   // 键盘弹起、旋转、切前后台都会改视口；白屏常常发生在这些时刻
   useEffect(() => {
-    const onResize = () => logLayout('resize')
+    // 键盘动画中每帧都有 resize。等视口稳定后再测布局、写原生日志。
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined
+    const onResize = () => {
+      clearTimeout(resizeTimer)
+      resizeTimer = setTimeout(() => logLayout('resize'), 150)
+    }
     const onVisibility = () => {
+      clearTimeout(resizeTimer)
       logLayout(`visibility:${document.visibilityState}`)
       if (document.visibilityState === 'visible') {
         logGrid('resume')
@@ -114,6 +154,7 @@ export const App = () => {
     window.addEventListener('orientationchange', onResize)
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
+      clearTimeout(resizeTimer)
       window.removeEventListener('resize', onResize)
       window.removeEventListener('orientationchange', onResize)
       document.removeEventListener('visibilitychange', onVisibility)
@@ -125,10 +166,13 @@ export const App = () => {
       <div ref={frameRef} className={styles.frame}>
         {isMobile ? <MobileSider /> : siderCollapsed ? null : <Sider />}
         <main className={clsx(styles.main, isMobile && siderOpen && styles.mainPushed)} data-ds-main>
-          {storageWarning && (
+          {(storageWarning || emergency) && (
             <aside className={styles.storageWarning} role="status">
-              <span>{t('storageWarning')}</span>
-              <Button variant="outlined" size="s" onClick={() => openSettings('data')}>
+              <span>{t(storageWarning ? 'storageWarning' : 'rescueFound')}</span>
+              <Button variant="outlined" size="s" onClick={() => {
+                setEmergency(false)
+                openSettings('data')
+              }}>
                 {t('storageRecoveryAction')}
               </Button>
             </aside>
@@ -137,6 +181,9 @@ export const App = () => {
           {saveError ? (
             <div className={styles.saveError} role="alert">
               <span>{t('sessionSaveFailed')}</span>
+              <Button variant="outlined" size="s" disabled={importingHistory || exporting} onClick={() => void exportPending()}>
+                {t('rescueExport')}
+              </Button>
               <Button
                 variant="outlined"
                 size="s"
@@ -149,11 +196,11 @@ export const App = () => {
           ) : null}
           <div className={styles.content}>
             {siderCollapsed ? <CollapsedSider /> : null}
-            {!ready || (activeId !== null && !session) ? (
+            {!ready || (activeId !== null && !hasSession) ? (
               <div className={styles.loadingView}>
                 {isMobile ? <MobileHeader /> : null}
                 <div className={styles.loadingState} role="status" aria-live="polite">
-                  <span>
+                  <span className={(!ready ? initError : sessionLoadError) ? undefined : styles.loadingLabel}>
                     {(!ready ? initError : sessionLoadError)
                       ? t(!ready ? 'sessionListLoadFailed' : 'sessionLoadFailed')
                       : t('sessionLoading')}
@@ -175,12 +222,8 @@ export const App = () => {
                   ) : null}
                 </div>
               </div>
-            ) : session ? (
-              <SessionView
-                session={session}
-                streaming={streaming}
-                siderCollapsed={siderCollapsed}
-              />
+            ) : activeId !== null ? (
+              <SessionView sessionId={activeId} siderCollapsed={siderCollapsed} />
             ) : (
               <Welcome />
             )}
