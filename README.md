@@ -15,9 +15,11 @@
 |---|---|
 | 稳定线 | [1.2.23](https://github.com/wuhedaoshi/deepsleep/releases/tag/v1.2.23) |
 | 压缩实验线 | [1.3.23 压缩实验线](https://github.com/wuhedaoshi/deepsleep/releases/tag/v1.3.23-compaction) |
-| 进阶实验线 | [1.3.29 进阶实验线](https://github.com/wuhedaoshi/deepsleep/releases/tag/v1.3.29) |
+| 进阶实验线 | [1.3.40 进阶实验版](https://github.com/wuhedaoshi/deepsleep/releases/tag/v1.3.40) · [使用教程](release/Readme.txt) |
 
-新版会在正文仍在时重建空白会话列表。遇到本地保存失败，请点「重试保存」再退出。若本机正文已不存在，恢复仍需要已有备份。
+**遇到保存失败，请先留在应用里。** 有「紧急导出」时先保存 ZIP，旧版请先复制仍能看到的重要内容，再点「重试保存」。紧急导出不含附件原件，重要图片请单独保存。未保存内容有副本后再退出或升级。
+
+1.3.40 会尝试重建仍有正文的会话索引。升级前请先导出当前记录，保留原备份，直接覆盖安装。导入 ZIP 时默认合并，同 ID 的已有对话保留本机正文。补回原图需勾选「同时导入图片附件」。可在「设置 → 数据管理」查看会话恢复副本、开启自动备份。清除应用数据或卸载会删除应用私有副本。
 
 
 | 版本 | 适合谁 | 下载与源码 |
